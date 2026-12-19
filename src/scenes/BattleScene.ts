@@ -18,8 +18,8 @@ export interface BattleController {
   command(): CommandState;
   attach(ui: BattleUIScene): void;
   chooseAction(action: ActionType): void;
+  /** Runs the ordered action; the turn ends as soon as it finishes. */
   confirm(): void;
-  endTurn(): void;
   cancel(): void;
 }
 
@@ -73,7 +73,6 @@ export class BattleScene extends Phaser.Scene implements BattleController {
       if (this.animating) return;
       this.setCommand(clickTile(this.state, this.cmd, this.hexAt(p.worldX, p.worldY)));
     });
-    this.input.keyboard?.on('keydown-SPACE', () => this.endTurn());
     this.input.keyboard?.on('keydown-ESC', () => this.cancel());
     this.input.keyboard?.on('keydown-ENTER', () => this.confirm());
 
@@ -110,13 +109,10 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     const result = confirm(this.state, this.cmd);
     this.state = result.battle;
     this.setCommand(result.command);
-    this.animateUnit(unitId);
-  }
-
-  endTurn(): void {
-    if (this.animating) return;
-    this.state = endTurn(this.state);
-    this.setCommand(IDLE);
+    // Ordering an action is the player's whole turn: once it plays out, the next turn starts.
+    this.animateUnit(unitId, () => {
+      this.state = endTurn(this.state);
+    });
   }
 
   cancel(): void {
@@ -136,15 +132,14 @@ export class BattleScene extends Phaser.Scene implements BattleController {
   }
 
   private render(): void {
-    for (const u of this.state.units) this.unitSprites.get(u.id)?.setAlpha(u.hasActed ? 0.55 : 1);
     this.drawOverlay();
     this.ui?.render();
   }
 
-  private animateUnit(unitId: string): void {
+  private animateUnit(unitId: string, onDone: () => void): void {
     const u = getUnit(this.state, unitId);
     const sprite = this.unitSprites.get(unitId);
-    if (!u || !sprite) return;
+    if (!u || !sprite) return onDone();
     const to = this.tileCenter(u.pos);
     this.animating = true;
     this.tweens.add({
@@ -155,6 +150,7 @@ export class BattleScene extends Phaser.Scene implements BattleController {
       ease: 'Sine.easeInOut',
       onComplete: () => {
         this.animating = false;
+        onDone();
         this.render();
       },
     });

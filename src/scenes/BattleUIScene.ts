@@ -16,7 +16,7 @@ interface Button {
 
 /**
  * Screen-space UI over the battle field (not affected by the camera zoom):
- * turn counter, hint, end-turn button, the side panels of the selected unit,
+ * turn counter, hint, the side panels of the selected unit,
  * and the "행동 시작" button while picking a target.
  */
 export class BattleUIScene extends Phaser.Scene {
@@ -50,7 +50,6 @@ export class BattleUIScene extends Phaser.Scene {
       .text(width / 2, 30, '', { fontFamily: FONT, fontSize: '18px', color: COLORS.dimText })
       .setOrigin(0.5)
       .setStroke('#1b140e', 4);
-    this.makeButton('end-turn', width - 90, 34, 140, 40, '턴 종료', () => this.ctl.endTurn());
 
     this.leftPanel = this.makePanel(-PANEL_W, '캐릭터 정보');
     this.leftContent = this.add.container(0, 0);
@@ -95,10 +94,8 @@ export class BattleUIScene extends Phaser.Scene {
   private hint(battle: BattleState): string {
     const cmd = this.ctl.command();
     switch (cmd.phase) {
-      case 'idle': {
-        const ready = battle.units.some((u) => u.team === 'player' && !u.hasActed);
-        return ready ? '캐릭터를 클릭해 선택하세요' : '모든 캐릭터가 행동했습니다. 턴을 종료하세요';
-      }
+      case 'idle':
+        return '캐릭터를 클릭해 선택하세요';
       case 'selected': {
         const u = getUnit(battle, cmd.unitId);
         return u?.hasActed ? `${u.name}은(는) 이번 턴에 이미 행동했습니다` : '명령할 행동을 고르세요';
@@ -106,7 +103,7 @@ export class BattleUIScene extends Phaser.Scene {
       case 'targeting': {
         const label = ACTION_LABELS[cmd.action];
         return cmd.target
-          ? `${label} 대상을 골랐습니다. 행동 시작을 누르세요`
+          ? `${label} 대상을 골랐습니다. 행동 시작을 누르면 실행 후 턴이 끝납니다`
           : `${label}: 범위 안의 타일을 고르세요 (범위 밖을 누르면 취소)`;
       }
     }
