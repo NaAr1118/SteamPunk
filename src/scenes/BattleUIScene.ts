@@ -4,6 +4,7 @@ import {
   type ActionType,
   type BattleState,
   CLEAVE_DAMAGE,
+  COLLISION_DAMAGE,
   HEAL_AMOUNT,
   HEAL_RANGE,
   KINDS,
@@ -24,7 +25,7 @@ const PANEL_H = 400;
 const SLIDE_MS = 300;
 
 const TARGET_HINT: Record<ActionType, string> = {
-  move: '이동: 인접 타일을 고르세요',
+  move: '이동: 인접 타일을 고르세요 (캐릭터가 비켜 주면 들어감)',
   attack: '공격: 범위 안의 적을 고르세요',
   cleave: '베기: 방향을 고르세요 (그 방향과 양옆 1칸)',
   heal: '치유: 1칸 안의 아군을 고르세요',
@@ -160,7 +161,7 @@ export class BattleUIScene extends Phaser.Scene {
   private describe(unit: Unit, action: ActionType): string {
     switch (action) {
       case 'move':
-        return '인접한 빈 타일로 1칸';
+        return `인접 타일로 1칸 · 막히면 충돌 피해 ${COLLISION_DAMAGE}`;
       case 'attack': {
         const a = KINDS[unit.kind].attack!;
         return `${a.range}칸 안의 적 1명 · 피해 ${a.damage}`;

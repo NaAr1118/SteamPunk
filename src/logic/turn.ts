@@ -3,7 +3,10 @@
 //
 // 0. Orders are checked against the state at the start of the turn; invalid ones are dropped.
 //    Each unit carries out at most one order (the first valid one).
-// 1. Self (자신): moves. If two units move to the same tile, neither moves.
+// 1. Self (자신): moves, see resolveMoves. A move may target an occupied tile and succeeds if that
+//    tile is empty once the turn's moves settle. Otherwise the unit collides and goes back:
+//    COLLISION_DAMAGE to itself and to the unit still standing there. Allies pass through each other;
+//    enemies trying to swap tiles collide. Collision damage is added to phase 3 damage.
 // 2. Ally (아군): heals. 치유 follows its target but fails if it moved out of range.
 //    HP is capped at max right away, so healing a unit at full HP does nothing.
 // 3. Opponent / tile (상대·타일): attacks, cleaves and marks, all at once.
@@ -20,6 +23,7 @@ import {
   type ActionPhase,
   type BattleState,
   CLEAVE_DAMAGE,
+  COLLISION_DAMAGE,
   HEAL_AMOUNT,
   HEAL_RANGE,
   KINDS,
@@ -36,8 +40,12 @@ import { type Hex, hexDistance, hexEquals, hexKey } from './hex';
 
 export type TurnEvent =
   | { type: 'move'; unitId: string; from: Hex; to: Hex }
-  /** Two units tried to enter the same tile; both stay put. */
-  | { type: 'blocked'; unitId: string; from: Hex; to: Hex }
+  /**
+   * The unit could not enter `to` and went back to `from`, taking `damage`.
+   * `hitId` is the unit it bumped into that stayed on `to` (taking `hitDamage`); absent when
+   * it collided with another unit entering the same tile or with an enemy swapping tiles.
+   */
+  | { type: 'collide'; unitId: string; from: Hex; to: Hex; damage: number; hitId?: string; hitDamage?: number }
   | { type: 'heal'; unitId: string; targetId: string; success: boolean; amount: number }
   | { type: 'mark'; unitId: string; center: Hex; tiles: Hex[]; affected: string[] }
   | { type: 'attack'; unitId: string; targetId: string; hit: boolean; damage: number }
@@ -67,14 +75,23 @@ export function resolveTurn(s: BattleState, orders: readonly Action[]): TurnResu
     s.units.filter((o) => o.team !== attacker.team && tiles.some((t) => hexEquals(t, pos.get(o.id)!)));
 
   // --- 1. self: moves ---
-  const moves = inPhase('self').filter((o) => o.type === 'move');
-  const claims = new Map<string, number>();
-  for (const m of moves) claims.set(hexKey(m.to), (claims.get(hexKey(m.to)) ?? 0) + 1);
-  for (const m of moves) {
-    const from = unit(m.unitId).pos;
-    const ok = claims.get(hexKey(m.to)) === 1;
-    if (ok) pos.set(m.unitId, m.to);
-    events.push({ type: ok ? 'move' : 'blocked', unitId: m.unitId, from, to: m.to });
+  const damage = new Map<string, number>();
+  const hurt = (id: string, base: number) => {
+    const dmg = vulnerable.get(id)! > 0 ? base * 2 : base;
+    damage.set(id, (damage.get(id) ?? 0) + dmg);
+    return dmg;
+  };
+  const moves = inPhase('self').filter((o): o is Extract<Action, { type: 'move' }> => o.type === 'move');
+  for (const r of resolveMoves(s, moves)) {
+    const from = unit(r.unitId).pos;
+    if (r.ok) {
+      pos.set(r.unitId, r.to);
+      events.push({ type: 'move', unitId: r.unitId, from, to: r.to });
+      continue;
+    }
+    const e: TurnEvent = { type: 'collide', unitId: r.unitId, from, to: r.to, damage: hurt(r.unitId, COLLISION_DAMAGE) };
+    if (r.hitId) Object.assign(e, { hitId: r.hitId, hitDamage: hurt(r.hitId, COLLISION_DAMAGE) });
+    events.push(e);
   }
 
   // --- 2. ally: heals ---
@@ -86,12 +103,6 @@ export function resolveTurn(s: BattleState, orders: readonly Action[]): TurnResu
   }
 
   // --- 3. opponent / tile: attacks, cleaves, marks (simultaneous) ---
-  const damage = new Map<string, number>();
-  const hurt = (id: string, base: number) => {
-    const dmg = vulnerable.get(id)! > 0 ? base * 2 : base;
-    damage.set(id, (damage.get(id) ?? 0) + dmg);
-    return dmg;
-  };
   for (const o of inPhase('opponent')) {
     switch (o.type) {
       case 'attack': {
@@ -130,4 +141,67 @@ export function resolveTurn(s: BattleState, orders: readonly Action[]): TurnResu
 
   const battle: BattleState = { ...s, turn: s.turn + 1, units };
   return { battle, events, outcome: outcome(battle) };
+}
+
+export interface MoveResult {
+  readonly unitId: string;
+  readonly to: Hex;
+  readonly ok: boolean;
+  /** For a failed move: the unit still standing on `to` that it bumped into, if any. */
+  readonly hitId?: string;
+}
+
+/**
+ * Settles all moves of a turn at once. Each move targets an adjacent tile, empty or not.
+ * - The tile's unit stays (no move, or its own move failed): the mover bumps into it.
+ * - Two or more units enter the same (emptied) tile: they all fail.
+ * - Two enemies move into each other's tile: both fail. Allies swap (pass through each other).
+ * - Units moving in a closed loop (A to B's tile, B to A's, ...) all succeed.
+ * A failure goes back down the line: whoever moved into the failed unit's tile bumps into it.
+ */
+export function resolveMoves(s: BattleState, moves: readonly Extract<Action, { type: 'move' }>[]): MoveResult[] {
+  const moving = new Map(moves.map((m) => [m.unitId, m]));
+  const occupant = new Map(s.units.map((u) => [hexKey(u.pos), u]));
+  const unit = new Map(s.units.map((u) => [u.id, u]));
+  const result = new Map<string, MoveResult>();
+  const decide = (m: Extract<Action, { type: 'move' }>, ok: boolean, hitId?: string) =>
+    result.set(m.unitId, { unitId: m.unitId, to: m.to, ok, ...(hitId ? { hitId } : {}) });
+
+  // Enemies trying to swap tiles collide head-on.
+  for (const m of moves) {
+    const o = occupant.get(hexKey(m.to));
+    const back = o && moving.get(o.id);
+    if (back && o.team !== unit.get(m.unitId)!.team && hexEquals(back.to, unit.get(m.unitId)!.pos)) decide(m, false);
+  }
+
+  const byTile = new Map<string, Extract<Action, { type: 'move' }>[]>();
+  for (const m of moves) byTile.set(hexKey(m.to), [...(byTile.get(hexKey(m.to)) ?? []), m]);
+  const pending = () => moves.filter((m) => !result.has(m.unitId));
+
+  for (;;) {
+    let changed = false;
+    for (const [key, group] of byTile) {
+      const open = group.filter((m) => !result.has(m.unitId));
+      if (open.length === 0) continue;
+      const o = occupant.get(key);
+      const leaving = o && moving.has(o.id) ? result.get(o.id) : undefined;
+      if (o && (!moving.has(o.id) || leaving?.ok === false)) {
+        for (const m of open) decide(m, false, o.id); // the unit there stays: bump into it
+      } else if (o && !leaving) {
+        continue; // wait until we know whether it leaves
+      } else if (group.length > 1) {
+        for (const m of open) decide(m, false); // several units entering the same tile
+      } else {
+        decide(open[0], true);
+      }
+      changed = true;
+    }
+    if (pending().length === 0) break;
+    if (changed) continue;
+    // Stuck: only loops remain. A loop tile that others also enter is contested; otherwise the loop rotates.
+    const contested = pending().filter((m) => byTile.get(hexKey(m.to))!.length > 1);
+    if (contested.length) for (const m of contested) decide(m, false);
+    else for (const m of pending()) decide(m, true);
+  }
+  return moves.map((m) => result.get(m.unitId)!);
 }

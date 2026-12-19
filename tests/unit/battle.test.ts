@@ -37,10 +37,10 @@ describe('setup', () => {
 });
 
 describe('move', () => {
-  it('offers adjacent free tiles only', () => {
+  it('offers every adjacent tile, occupied ones included', () => {
     const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'enemy', 2, 2)]);
-    expect(keys(moveTargets(s, 'a'))).toEqual(['0,2', '0,3', '1,1', '1,3', '2,1'].sort());
-    expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(2, 2) })).toMatch(/occupied/);
+    expect(keys(moveTargets(s, 'a'))).toEqual(['0,2', '0,3', '1,1', '1,3', '2,1', '2,2'].sort());
+    expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(2, 2) })).toBeNull();
     expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(1, 4) })).toMatch(/adjacent/);
   });
 });
