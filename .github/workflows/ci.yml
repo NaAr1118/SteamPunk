@@ -27,6 +27,8 @@ jobs:
         run: npm test
       - name: Build
         run: npm run build
+        env:
+          COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       - name: Browser smoke test
         run: npm run test:e2e
       - name: Screenshot of the running game
