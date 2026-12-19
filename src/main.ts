@@ -1,5 +1,6 @@
 import Phaser from 'phaser';
 import { BattleScene } from './scenes/BattleScene';
+import { BattleUIScene } from './scenes/BattleUIScene';
 import { VERSION_LABEL, VersionOverlay } from './scenes/VersionOverlay';
 
 const game = new Phaser.Game({
@@ -9,7 +10,7 @@ const game = new Phaser.Game({
   height: 540,
   backgroundColor: '#2a1f16',
   scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
-  scene: [BattleScene, VersionOverlay],
+  scene: [BattleScene, BattleUIScene, VersionOverlay],
 });
 
 // Exposed for e2e tests and debugging from the browser console.

@@ -5,8 +5,8 @@ import { hex, hexKey, rectangleField } from '../../src/logic/hex';
 const field = rectangleField(5, 5);
 const setup = () =>
   createBattle(field, [
-    { id: 'a', name: 'A', team: 'player', pos: hex(1, 2) },
-    { id: 'b', name: 'B', team: 'enemy', pos: hex(2, 2) },
+    { id: 'a', name: 'A', team: 'player', actions: ['move'], pos: hex(1, 2) },
+    { id: 'b', name: 'B', team: 'enemy', actions: ['move'], pos: hex(2, 2) },
   ]);
 
 describe('battle: move', () => {
@@ -17,7 +17,7 @@ describe('battle: move', () => {
   });
 
   it('excludes tiles off the field', () => {
-    const s = createBattle(field, [{ id: 'a', name: 'A', team: 'player', pos: hex(0, 0) }]);
+    const s = createBattle(field, [{ id: 'a', name: 'A', team: 'player', actions: ['move'], pos: hex(0, 0) }]);
     expect(moveTargets(s, 'a').map(hexKey).sort()).toEqual(['0,1', '1,0']);
   });
 
@@ -32,7 +32,7 @@ describe('battle: move', () => {
     const s = setup();
     expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(1, 4) })).toMatch(/adjacent/);
     expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(2, 2) })).toMatch(/occupied/);
-    const edge = createBattle(field, [{ id: 'a', name: 'A', team: 'player', pos: hex(0, 0) }]);
+    const edge = createBattle(field, [{ id: 'a', name: 'A', team: 'player', actions: ['move'], pos: hex(0, 0) }]);
     expect(validateAction(edge, { type: 'move', unitId: 'a', to: hex(-1, 0) })).toMatch(/not a tile/);
     expect(() => performAction(s, { type: 'move', unitId: 'a', to: hex(2, 2) })).toThrow();
   });
@@ -45,6 +45,6 @@ describe('battle: move', () => {
   });
 
   it('rejects invalid setups', () => {
-    expect(() => createBattle(field, [{ id: 'a', name: 'A', team: 'player', pos: hex(-5, 0) }])).toThrow();
+    expect(() => createBattle(field, [{ id: 'a', name: 'A', team: 'player', actions: ['move'], pos: hex(-5, 0) }])).toThrow();
   });
 });
