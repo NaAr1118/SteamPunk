@@ -1,45 +1,50 @@
 import Phaser from 'phaser';
-import { type BattleState, type Unit, createBattle, endTurn, getUnit, moveTargets, performAction, unitAt } from '../logic/battle';
+import { type ActionType, type BattleState, type Unit, actionRange, createBattle, endTurn, getUnit } from '../logic/battle';
+import { type CommandState, IDLE, chooseAction, clickTile, confirm } from '../logic/command';
 import { type Hex, hex, hexCorners, hexEquals, hexKey, hexToPixel, pixelToHex, rectangleField } from '../logic/hex';
+import type { BattleUIScene } from './BattleUIScene';
+import { COLORS, FONT, drawUnitIcon } from './theme';
 
 const FIELD_COLS = 11;
 const FIELD_ROWS = 7;
 const HEX_SIZE = 36;
+/** Camera zoom while a unit is selected. */
+export const SELECT_ZOOM = 1.5;
+const CAMERA_MS = 300;
 
-const COLORS = {
-  tile: 0x4a3a2a,
-  tileAlt: 0x54412e,
-  tileEdge: 0x8c6a3a,
-  hover: 0x6b5236,
-  moveFill: 0x3f7f8c,
-  moveEdge: 0x8fe3ef,
-  selectEdge: 0xf2d27a,
-  brass: 0xb5873a,
-  copper: 0x8c4a2f,
-  dark: 0x1b140e,
-  text: '#e8c27a',
-  dimText: '#a08a64',
-};
+/** What the UI scene needs to draw, and the commands it can send back. */
+export interface BattleController {
+  battle(): BattleState;
+  command(): CommandState;
+  attach(ui: BattleUIScene): void;
+  chooseAction(action: ActionType): void;
+  confirm(): void;
+  endTurn(): void;
+  cancel(): void;
+}
 
 /** Debug/test handle exposed as window.__BATTLE__. */
 export interface BattleDebug {
   state(): BattleState;
-  selectedUnitId(): string | null;
-  /** Game-space pixel center of a tile. */
+  command(): CommandState;
+  zoom(): number;
+  /** True once camera pan/zoom and unit movement have finished. */
+  settled(): boolean;
+  /** Where tile (q, r) is on screen, in game pixels (accounts for camera zoom). */
   tileCenter(q: number, r: number): { x: number; y: number };
+  /** Where a named UI button is on screen, in game pixels. */
+  button(name: string): { x: number; y: number; enabled: boolean } | null;
 }
 
-/** The battle field: hex tiles, units and the actions they can take. */
-export class BattleScene extends Phaser.Scene {
+/** The battle field: hex tiles and units, plus the camera. HUD and panels live in BattleUIScene. */
+export class BattleScene extends Phaser.Scene implements BattleController {
   private state!: BattleState;
-  private selectedId: string | null = null;
+  private cmd: CommandState = IDLE;
   private hovered: Hex | null = null;
   private origin = { x: 0, y: 0 };
-  private tileLayer!: Phaser.GameObjects.Graphics;
   private overlay!: Phaser.GameObjects.Graphics;
   private unitSprites = new Map<string, Phaser.GameObjects.Container>();
-  private turnText!: Phaser.GameObjects.Text;
-  private hintText!: Phaser.GameObjects.Text;
+  private ui?: BattleUIScene;
   private animating = false;
 
   constructor() {
@@ -48,87 +53,131 @@ export class BattleScene extends Phaser.Scene {
 
   create(): void {
     const tiles = rectangleField(FIELD_COLS, FIELD_ROWS);
-    this.state = createBattle(tiles, [{ id: 'hero', name: '기관사', team: 'player', pos: hex(3, 3) }]);
+    this.state = createBattle(tiles, [
+      { id: 'hero', name: '기관사', team: 'player', actions: ['move'], pos: hex(3, 3) },
+    ]);
+    this.cmd = IDLE;
 
     this.computeOrigin(tiles);
-    this.tileLayer = this.add.graphics();
+    this.drawTiles(this.add.graphics());
     this.overlay = this.add.graphics();
-    this.drawTiles();
     for (const u of this.state.units) this.unitSprites.set(u.id, this.createUnitSprite(u));
-    this.createHud();
 
     this.input.on('pointermove', (p: Phaser.Input.Pointer) => {
       const h = this.hexAt(p.worldX, p.worldY);
-      if (h && this.hovered && hexEquals(h, this.hovered)) return;
+      if ((h && this.hovered && hexEquals(h, this.hovered)) || h === this.hovered) return;
       this.hovered = h;
-      this.refresh();
+      this.drawOverlay();
     });
-    this.input.on('pointerdown', (p: Phaser.Input.Pointer) => this.onTileClick(p.worldX, p.worldY));
-    this.input.keyboard?.on('keydown-SPACE', () => this.onEndTurn());
-    this.input.keyboard?.on('keydown-ESC', () => this.select(null));
+    this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
+      if (this.animating) return;
+      this.setCommand(clickTile(this.state, this.cmd, this.hexAt(p.worldX, p.worldY)));
+    });
+    this.input.keyboard?.on('keydown-SPACE', () => this.endTurn());
+    this.input.keyboard?.on('keydown-ESC', () => this.cancel());
+    this.input.keyboard?.on('keydown-ENTER', () => this.confirm());
 
-    this.refresh();
+    this.drawOverlay();
+    // The UI scene calls attach() once it is created; the game is ready after that.
+    this.scene.launch('BattleUI', { controller: this as BattleController });
+  }
 
-    const debug: BattleDebug = {
-      state: () => this.state,
-      selectedUnitId: () => this.selectedId,
-      tileCenter: (q, r) => this.tileCenter(hex(q, r)),
-    };
-    (window as unknown as { __BATTLE__?: BattleDebug }).__BATTLE__ = debug;
+  // --- BattleController ---------------------------------------------------
+
+  battle(): BattleState {
+    return this.state;
+  }
+
+  command(): CommandState {
+    return this.cmd;
+  }
+
+  attach(ui: BattleUIScene): void {
+    this.ui = ui;
+    ui.render();
+    this.exposeDebug();
     this.game.events.emit('scene-ready', this.scene.key);
     (window as unknown as { __GAME_READY__?: boolean }).__GAME_READY__ = true;
   }
 
-  // --- input ---------------------------------------------------------------
+  chooseAction(action: ActionType): void {
+    this.setCommand(chooseAction(this.state, this.cmd, action));
+  }
 
-  private onTileClick(x: number, y: number): void {
+  confirm(): void {
+    if (this.animating || this.cmd.phase !== 'targeting' || !this.cmd.target) return;
+    const unitId = this.cmd.unitId;
+    const result = confirm(this.state, this.cmd);
+    this.state = result.battle;
+    this.setCommand(result.command);
+    this.animateUnit(unitId);
+  }
+
+  endTurn(): void {
     if (this.animating) return;
-    const h = this.hexAt(x, y);
-    if (!h) return this.select(null);
-
-    const clickedUnit = unitAt(this.state, h);
-    if (clickedUnit?.team === 'player') {
-      return this.select(clickedUnit.id === this.selectedId ? null : clickedUnit.id);
-    }
-    if (this.selectedId && moveTargets(this.state, this.selectedId).some((t) => hexEquals(t, h))) {
-      return this.move(this.selectedId, h);
-    }
-    this.select(null);
+    this.state = endTurn(this.state);
+    this.setCommand(IDLE);
   }
 
-  private select(unitId: string | null): void {
-    this.selectedId = unitId;
-    this.refresh();
+  cancel(): void {
+    this.setCommand(IDLE);
   }
 
-  private move(unitId: string, to: Hex): void {
-    this.state = performAction(this.state, { type: 'move', unitId, to });
-    this.selectedId = null;
+  // --- state changes ---------------------------------------------------------
+
+  private setCommand(next: CommandState): void {
+    const prev = this.cmd;
+    this.cmd = next;
+    const selectedNow = next.phase === 'selected' ? next.unitId : null;
+    const selectedBefore = prev.phase === 'selected' ? prev.unitId : null;
+    if (selectedNow && selectedNow !== selectedBefore) this.focusUnit(selectedNow);
+    else if (!selectedNow && selectedBefore) this.resetCamera();
+    this.render();
+  }
+
+  private render(): void {
+    for (const u of this.state.units) this.unitSprites.get(u.id)?.setAlpha(u.hasActed ? 0.55 : 1);
+    this.drawOverlay();
+    this.ui?.render();
+  }
+
+  private animateUnit(unitId: string): void {
+    const u = getUnit(this.state, unitId);
+    const sprite = this.unitSprites.get(unitId);
+    if (!u || !sprite) return;
+    const to = this.tileCenter(u.pos);
     this.animating = true;
-    const sprite = this.unitSprites.get(unitId)!;
-    const target = this.tileCenter(to);
-    this.refresh();
     this.tweens.add({
       targets: sprite,
-      x: target.x,
-      y: target.y,
+      x: to.x,
+      y: to.y,
       duration: 220,
       ease: 'Sine.easeInOut',
       onComplete: () => {
         this.animating = false;
-        this.refresh();
+        this.render();
       },
     });
   }
 
-  private onEndTurn(): void {
-    if (this.animating) return;
-    this.state = endTurn(this.state);
-    this.selectedId = null;
-    this.refresh();
+  // --- camera ----------------------------------------------------------------
+
+  private focusUnit(unitId: string): void {
+    const u = getUnit(this.state, unitId);
+    if (!u) return;
+    const c = this.tileCenter(u.pos);
+    const cam = this.cameras.main;
+    cam.pan(c.x, c.y, CAMERA_MS, 'Sine.easeInOut', true);
+    cam.zoomTo(SELECT_ZOOM, CAMERA_MS, 'Sine.easeInOut', true);
   }
 
-  // --- geometry ------------------------------------------------------------
+  private resetCamera(): void {
+    const cam = this.cameras.main;
+    cam.pan(this.scale.width / 2, this.scale.height / 2, CAMERA_MS, 'Sine.easeInOut', true);
+    cam.zoomTo(1, CAMERA_MS, 'Sine.easeInOut', true);
+  }
+
+  // --- geometry ----------------------------------------------------------------
 
   private computeOrigin(tiles: Hex[]): void {
     const pts = tiles.map((t) => hexToPixel(t, HEX_SIZE));
@@ -150,15 +199,14 @@ export class BattleScene extends Phaser.Scene {
     return this.state.tiles.has(hexKey(h)) ? h : null;
   }
 
-  // --- drawing -------------------------------------------------------------
-
   private hexPoints(h: Hex, inset = 0): Phaser.Math.Vector2[] {
     const c = this.tileCenter(h);
     return hexCorners(HEX_SIZE - inset).map((p) => new Phaser.Math.Vector2(c.x + p.x, c.y + p.y));
   }
 
-  private drawTiles(): void {
-    const g = this.tileLayer;
+  // --- drawing -----------------------------------------------------------------
+
+  private drawTiles(g: Phaser.GameObjects.Graphics): void {
     for (const key of this.state.tiles) {
       const [q, r] = key.split(',').map(Number);
       const h = hex(q, r);
@@ -173,104 +221,62 @@ export class BattleScene extends Phaser.Scene {
     }
   }
 
-  /** Redraws everything that depends on state: highlights, unit tint, HUD. */
-  private refresh(): void {
+  /** Hover, selection, action range and chosen target. */
+  private drawOverlay(): void {
     const g = this.overlay;
     g.clear();
+    const c = this.cmd;
 
-    if (this.hovered && !this.animating) {
+    if (this.hovered && c.phase !== 'selected') {
       g.fillStyle(COLORS.hover, 0.5);
       g.fillPoints(this.hexPoints(this.hovered, 2), true);
     }
 
-    const selected = this.selectedId ? getUnit(this.state, this.selectedId) : undefined;
-    if (selected) {
-      for (const t of moveTargets(this.state, selected.id)) {
+    if (c.phase === 'targeting') {
+      for (const t of actionRange(this.state, c.unitId, c.action)) {
+        const isTarget = c.target && hexEquals(t, c.target);
         const isHover = this.hovered && hexEquals(t, this.hovered);
-        g.fillStyle(COLORS.moveFill, isHover ? 0.85 : 0.55);
+        g.fillStyle(isTarget ? COLORS.targetFill : COLORS.rangeFill, isTarget ? 0.85 : isHover ? 0.8 : 0.55);
         g.fillPoints(this.hexPoints(t, 3), true);
-        g.lineStyle(2, COLORS.moveEdge, 0.9);
+        g.lineStyle(isTarget ? 3 : 2, isTarget ? COLORS.selectEdge : COLORS.rangeEdge, 1);
         g.strokePoints(this.hexPoints(t, 3), true, true);
       }
-      g.lineStyle(3, COLORS.selectEdge, 1);
-      g.strokePoints(this.hexPoints(selected.pos, 2), true, true);
     }
 
-    for (const u of this.state.units) {
-      this.unitSprites.get(u.id)?.setAlpha(u.hasActed ? 0.55 : 1);
+    if (c.phase !== 'idle') {
+      const u = getUnit(this.state, c.unitId);
+      if (u) {
+        g.lineStyle(3, COLORS.selectEdge, 1);
+        g.strokePoints(this.hexPoints(u.pos, 2), true, true);
+      }
     }
-
-    this.turnText.setText(`턴 ${this.state.turn}`);
-    this.hintText.setText(this.hint(selected));
-  }
-
-  private hint(selected: Unit | undefined): string {
-    if (selected) return `${selected.name}: 이동할 인접 타일을 고르세요`;
-    const ready = this.state.units.filter((u) => u.team === 'player' && !u.hasActed);
-    if (ready.length === 0) return '모든 캐릭터가 행동했습니다. 턴을 종료하세요';
-    return '캐릭터를 클릭해 선택하세요';
   }
 
   private createUnitSprite(u: Unit): Phaser.GameObjects.Container {
     const c = this.tileCenter(u.pos);
-    const g = this.add.graphics();
-    // Brass cog ring.
-    g.fillStyle(COLORS.brass, 1);
-    const teeth = 10;
-    for (let i = 0; i < teeth; i++) {
-      const a = (i / teeth) * Math.PI * 2;
-      g.fillCircle(Math.cos(a) * 21, Math.sin(a) * 21, 4.5);
-    }
-    g.fillCircle(0, 0, 21);
-    g.fillStyle(COLORS.copper, 1);
-    g.fillCircle(0, 0, 16);
-    // Top hat.
-    g.fillStyle(COLORS.dark, 1);
-    g.fillRect(-9, -13, 18, 12);
-    g.fillRect(-13, -3, 26, 4);
-    g.fillStyle(COLORS.brass, 1);
-    g.fillRect(-9, -5, 18, 2);
-    // Goggles.
-    g.fillStyle(0x9fd8e0, 1);
-    g.fillCircle(-5, 7, 3.5);
-    g.fillCircle(5, 7, 3.5);
     const label = this.add
-      .text(0, 30, u.name, { fontFamily: 'Georgia, serif', fontSize: '13px', color: COLORS.text })
+      .text(0, 30, u.name, { fontFamily: FONT, fontSize: '13px', color: COLORS.text })
       .setOrigin(0.5, 0)
       .setStroke('#1b140e', 3);
-    return this.add.container(c.x, c.y, [g, label]).setDepth(10);
+    return this.add.container(c.x, c.y, [drawUnitIcon(this.add.graphics()), label]).setDepth(10);
   }
 
-  private createHud(): void {
-    const { width } = this.scale;
-    this.turnText = this.add
-      .text(24, 18, '', { fontFamily: 'Georgia, serif', fontSize: '28px', color: COLORS.text })
-      .setStroke('#1b140e', 4);
-    this.hintText = this.add
-      .text(width / 2, 30, '', { fontFamily: 'Georgia, serif', fontSize: '18px', color: COLORS.dimText })
-      .setOrigin(0.5);
+  // --- debug -------------------------------------------------------------------
 
-    const btn = this.add.container(width - 90, 34);
-    const bg = this.add.graphics();
-    const draw = (hover: boolean) => {
-      bg.clear();
-      bg.fillStyle(hover ? COLORS.brass : COLORS.copper, 1);
-      bg.fillRoundedRect(-70, -20, 140, 40, 8);
-      bg.lineStyle(2, COLORS.brass, 1);
-      bg.strokeRoundedRect(-70, -20, 140, 40, 8);
+  private exposeDebug(): void {
+    const cam = this.cameras.main;
+    const debug: BattleDebug = {
+      state: () => this.state,
+      command: () => this.cmd,
+      zoom: () => cam.zoom,
+      settled: () => !this.animating && !!this.ui?.isSettled() && !cam.panEffect.isRunning && !cam.zoomEffect.isRunning,
+      tileCenter: (q, r) => {
+        const w = this.tileCenter(hex(q, r));
+        const v = cam.worldView;
+        return { x: cam.x + (w.x - v.x) * cam.zoom, y: cam.y + (w.y - v.y) * cam.zoom };
+      },
+      button: (name) => this.ui?.buttonInfo(name) ?? null,
     };
-    draw(false);
-    const txt = this.add
-      .text(0, 0, '턴 종료', { fontFamily: 'Georgia, serif', fontSize: '18px', color: '#f5e6c4' })
-      .setOrigin(0.5);
-    btn.add([bg, txt]);
-    btn.setSize(140, 40).setInteractive({ useHandCursor: true });
-    btn.on('pointerover', () => draw(true));
-    btn.on('pointerout', () => draw(false));
-    btn.on('pointerdown', (_p: Phaser.Input.Pointer, _x: number, _y: number, e: Phaser.Types.Input.EventData) => {
-      e.stopPropagation();
-      this.onEndTurn();
-    });
-    btn.setName('end-turn');
+    (window as unknown as { __BATTLE__?: BattleDebug }).__BATTLE__ = debug;
   }
 }

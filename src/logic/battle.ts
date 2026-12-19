@@ -8,6 +8,8 @@ export interface Unit {
   readonly name: string;
   readonly team: Team;
   readonly pos: Hex;
+  /** Actions this unit can be ordered to take, in button order. */
+  readonly actions: readonly ActionType[];
   /** Each unit may take one action per turn. */
   readonly hasActed: boolean;
 }
@@ -21,6 +23,12 @@ export interface BattleState {
 
 /** Everything a unit can do on its turn. New actions get added to this union. */
 export type Action = { type: 'move'; unitId: string; to: Hex };
+export type ActionType = Action['type'];
+
+/** Display name of each action type. */
+export const ACTION_LABELS: Record<ActionType, string> = {
+  move: '이동',
+};
 
 export function createBattle(tiles: readonly Hex[], units: readonly Omit<Unit, 'hasActed'>[]): BattleState {
   const tileSet = new Set(tiles.map(hexKey));
@@ -47,11 +55,30 @@ export function moveTargets(s: BattleState, unitId: string): Hex[] {
   return hexNeighbors(u.pos).filter((h) => isTile(s, h) && !unitAt(s, h));
 }
 
+/** Tiles the unit could target with an action of this type right now. */
+export function actionRange(s: BattleState, unitId: string, type: ActionType): Hex[] {
+  const u = getUnit(s, unitId);
+  if (!u || u.hasActed || !u.actions.includes(type)) return [];
+  switch (type) {
+    case 'move':
+      return moveTargets(s, unitId);
+  }
+}
+
+/** The concrete action for a unit, action type and chosen target tile. */
+export function buildAction(type: ActionType, unitId: string, target: Hex): Action {
+  switch (type) {
+    case 'move':
+      return { type: 'move', unitId, to: target };
+  }
+}
+
 /** Why an action is not allowed, or null if it is. */
 export function validateAction(s: BattleState, a: Action): string | null {
   const u = getUnit(s, a.unitId);
   if (!u) return 'unknown unit';
   if (u.hasActed) return 'unit already acted this turn';
+  if (!u.actions.includes(a.type)) return 'unit cannot do that';
   switch (a.type) {
     case 'move':
       if (!isTile(s, a.to)) return 'target is not a tile';
