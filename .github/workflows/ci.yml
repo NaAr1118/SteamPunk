@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Browser smoke test
+        run: npm run test:e2e
+      - name: Screenshot of the running game
+        if: always()
+        run: |
+          mkdir -p screenshots
+          npm run preview > /tmp/preview.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:4173 >/dev/null && break; sleep 1; done
+          npm run screenshot -- http://localhost:4173 screenshots/game.png 2000
+      # Artifact uploads are best-effort: the account-wide artifact storage quota
+      # can be full, and that must not turn the build red.
+      - name: Upload playable build (download, unzip, open with any static server)
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          retention-days: 7
+          name: web-build
+          path: dist
+      - name: Upload screenshots and test report
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          retention-days: 7
+          name: test-output
+          path: |
+            screenshots
+            test-results
+            playwright-report
+          if-no-files-found: ignore
