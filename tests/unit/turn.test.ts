@@ -24,14 +24,130 @@ describe('moves', () => {
     expect(getUnit(r.battle, 'e')?.pos).toEqual(hex(4, 2));
   });
 
-  it('two units moving into the same tile both stay', () => {
+  it('two units moving into the same tile collide: both stay and take 1', () => {
     const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('e', 'gunner', 'enemy', 3, 2)]);
     const r = resolveTurn(s, [
       { type: 'move', unitId: 'a', to: hex(2, 2) },
       { type: 'move', unitId: 'e', to: hex(2, 2) },
     ]);
     expect(getUnit(r.battle, 'a')?.pos).toEqual(hex(1, 2));
-    expect(r.events.map((e) => e.type)).toEqual(['blocked', 'blocked']);
+    expect(getUnit(r.battle, 'e')?.pos).toEqual(hex(3, 2));
+    expect(r.events.map((e) => e.type)).toEqual(['collide', 'collide']);
+    expect(getUnit(r.battle, 'a')?.hp).toBe(9);
+    expect(getUnit(r.battle, 'e')?.hp).toBe(9);
+  });
+});
+
+describe('moving into an occupied tile', () => {
+  it('works when the unit there moves away', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'player', 2, 2), u('e', 'gunner', 'enemy', 6, 2)]);
+    const r = resolveTurn(s, [
+      { type: 'move', unitId: 'a', to: hex(2, 2) },
+      { type: 'move', unitId: 'b', to: hex(3, 2) },
+    ]);
+    expect(getUnit(r.battle, 'a')?.pos).toEqual(hex(2, 2));
+    expect(getUnit(r.battle, 'b')?.pos).toEqual(hex(3, 2));
+    expect(r.battle.units.every((x) => x.hp === 10)).toBe(true);
+  });
+
+  it('also into an enemy tile, if the enemy moves elsewhere', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('e', 'gunner', 'enemy', 2, 2)]);
+    const r = resolveTurn(s, [
+      { type: 'move', unitId: 'a', to: hex(2, 2) },
+      { type: 'move', unitId: 'e', to: hex(3, 2) },
+    ]);
+    expect(getUnit(r.battle, 'a')?.pos).toEqual(hex(2, 2));
+    expect(getUnit(r.battle, 'e')?.pos).toEqual(hex(3, 2));
+  });
+
+  it('bumps into a unit that stays: back to the start, 1 damage each', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('e', 'gunner', 'enemy', 2, 2)]);
+    const r = resolveTurn(s, [{ type: 'move', unitId: 'a', to: hex(2, 2) }]);
+    expect(getUnit(r.battle, 'a')).toMatchObject({ pos: hex(1, 2), hp: 9 });
+    expect(getUnit(r.battle, 'e')).toMatchObject({ pos: hex(2, 2), hp: 9 });
+    expect(r.events).toEqual([{ type: 'collide', unitId: 'a', from: hex(1, 2), to: hex(2, 2), damage: 1, hitId: 'e', hitDamage: 1 }]);
+  });
+
+  it('bumping into an ally that stays hurts both too', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'player', 2, 2)]);
+    const r = resolveTurn(s, [{ type: 'move', unitId: 'a', to: hex(2, 2) }]);
+    expect(getUnit(r.battle, 'a')?.hp).toBe(9);
+    expect(getUnit(r.battle, 'b')?.hp).toBe(9);
+  });
+
+  it('allies swapping tiles pass through each other', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'medic', 'player', 2, 2)]);
+    const r = resolveTurn(s, [
+      { type: 'move', unitId: 'a', to: hex(2, 2) },
+      { type: 'move', unitId: 'b', to: hex(1, 2) },
+    ]);
+    expect(getUnit(r.battle, 'a')?.pos).toEqual(hex(2, 2));
+    expect(getUnit(r.battle, 'b')?.pos).toEqual(hex(1, 2));
+    expect(r.events.map((e) => e.type)).toEqual(['move', 'move']);
+  });
+
+  it('enemies swapping tiles collide head-on: both stay, 1 damage each', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('e', 'gunner', 'enemy', 2, 2)]);
+    const r = resolveTurn(s, [
+      { type: 'move', unitId: 'a', to: hex(2, 2) },
+      { type: 'move', unitId: 'e', to: hex(1, 2) },
+    ]);
+    expect(getUnit(r.battle, 'a')).toMatchObject({ pos: hex(1, 2), hp: 9 });
+    expect(getUnit(r.battle, 'e')).toMatchObject({ pos: hex(2, 2), hp: 9 });
+  });
+
+  it('a failure goes back down the line', () => {
+    // a -> b's tile, b -> c's tile, c stays: b bumps c, then a bumps b (b takes 2).
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'player', 2, 2), u('c', 'gunner', 'player', 3, 2)]);
+    const r = resolveTurn(s, [
+      { type: 'move', unitId: 'a', to: hex(2, 2) },
+      { type: 'move', unitId: 'b', to: hex(3, 2) },
+    ]);
+    expect(r.battle.units.map((x) => [x.id, x.pos.q, x.hp])).toEqual([
+      ['a', 1, 9],
+      ['b', 2, 8],
+      ['c', 3, 9],
+    ]);
+  });
+
+  it('two units entering a tile that empties collide with each other', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'player', 2, 2), u('e', 'gunner', 'enemy', 3, 2)]);
+    const r = resolveTurn(s, [
+      { type: 'move', unitId: 'b', to: hex(2, 3) },
+      { type: 'move', unitId: 'a', to: hex(2, 2) },
+      { type: 'move', unitId: 'e', to: hex(2, 2) },
+    ]);
+    expect(getUnit(r.battle, 'b')).toMatchObject({ pos: hex(2, 3), hp: 10 });
+    expect(getUnit(r.battle, 'a')).toMatchObject({ pos: hex(1, 2), hp: 9 });
+    expect(getUnit(r.battle, 'e')).toMatchObject({ pos: hex(3, 2), hp: 9 });
+  });
+
+  it('allies moving in a loop all get through', () => {
+    // Three mutually adjacent tiles: (1,2), (2,2), (1,3).
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'player', 2, 2), u('c', 'gunner', 'player', 1, 3)]);
+    const r = resolveTurn(s, [
+      { type: 'move', unitId: 'a', to: hex(2, 2) },
+      { type: 'move', unitId: 'b', to: hex(1, 3) },
+      { type: 'move', unitId: 'c', to: hex(1, 2) },
+    ]);
+    expect(r.events.map((e) => e.type)).toEqual(['move', 'move', 'move']);
+    expect(getUnit(r.battle, 'c')?.pos).toEqual(hex(1, 2));
+  });
+
+  it('collision damage is doubled by a mark and counts toward defeat', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2, { hp: 2, vulnerable: 2 }), u('e', 'gunner', 'enemy', 2, 2)]);
+    const r = resolveTurn(s, [{ type: 'move', unitId: 'a', to: hex(2, 2) }]);
+    expect(r.events[0]).toMatchObject({ type: 'collide', damage: 2, hitDamage: 1 });
+    expect(getUnit(r.battle, 'a')).toBeUndefined();
+  });
+
+  it('heals land before collision damage', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2, { hp: 9 }), u('m', 'medic', 'player', 1, 3), u('e', 'gunner', 'enemy', 2, 2)]);
+    const r = resolveTurn(s, [
+      { type: 'move', unitId: 'a', to: hex(2, 2) },
+      { type: 'heal', unitId: 'm', targetId: 'a' },
+    ]);
+    expect(getUnit(r.battle, 'a')?.hp).toBe(9);
   });
 });
 

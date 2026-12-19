@@ -8,6 +8,12 @@
 - 사용자의 로컬 기기(폴더 접근, Remote Control)는 사용하지 않는다. 로컬에서 실행해 보라고 안내하지 않는다.
 - 결과 확인은 헤드리스 브라우저 스크린샷, GitHub Actions 결과, GitHub Pages 배포본으로 한다.
 
+## 기획 문서 (필수)
+
+- 확정된 게임 규칙과 기획은 [`docs/design.md`](docs/design.md)에 있다. 작업 전에 읽는다.
+- 기획이 바뀌거나 새로 추가되는 변경(새 캐릭터·행동·화면, 규칙·수치·UI 흐름·AI 변경)은 **같은 PR에서 `docs/design.md`도 함께 고친다.** 문서 끝의 변경 이력 표에 PR 번호와 내용을 한 줄 추가한다.
+- 사용자가 정한 내용은 **[결정]**, 구현하면서 정한 내용은 **[구현]**으로 구분해서 적는다.
+
 ## 명령어
 
 | 목적 | 명령 |
@@ -38,6 +44,8 @@ src/main.ts          Phaser.Game 생성, window.__GAME__ 노출
 src/scenes/          씬 (Phaser.Scene)
 src/logic/           브라우저 없이 테스트 가능한 순수 게임 로직
 public/              그대로 복사되는 정적 에셋 (이미지, 사운드)
+docs/design.md       확정된 전투 규칙·기획서
+docs/images/         PR 설명에 쓰는 스크린샷 (screenshots/는 .gitignore 대상)
 tests/unit/          Vitest 단위 테스트 (src/logic 대상)
 tests/e2e/           Playwright 브라우저 테스트
 scripts/screenshot.mjs  헤드리스 스크린샷 도구

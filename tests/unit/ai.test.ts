@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { chooseOrder, teamOrders } from '../../src/logic/ai';
 import { type Action, type UnitSetup, createBattle, getUnit } from '../../src/logic/battle';
 import { hex, hexDistance, rectangleField } from '../../src/logic/hex';
+import { resolveTurn } from '../../src/logic/turn';
 
 const field = rectangleField(11, 7);
 const u = (id: string, kind: UnitSetup['kind'], team: UnitSetup['team'], q: number, r: number, extra: Partial<UnitSetup> = {}): UnitSetup => ({
@@ -55,6 +56,19 @@ describe('enemy AI', () => {
     const orders = teamOrders(s, 'enemy') as Extract<Action, { type: 'move' }>[];
     expect(orders).toHaveLength(2);
     expect(orders[0].to).not.toEqual(orders[1].to);
+  });
+
+  it('steps into a tile a teammate is leaving, without bumping anyone', () => {
+    // Two enemies in a row: the one behind follows into the front one's tile.
+    const s = createBattle(field, [u('p', 'gunner', 'player', 0, 3), u('e1', 'brawler', 'enemy', 6, 3), u('e2', 'brawler', 'enemy', 7, 3)]);
+    const orders = teamOrders(s, 'enemy');
+    const r = resolveTurn(s, orders);
+    expect(r.events.some((e) => e.type === 'collide')).toBe(false);
+    expect(r.events.filter((e) => e.type === 'move')).toHaveLength(2);
+    expect(orders).toEqual([
+      { type: 'move', unitId: 'e1', to: hex(5, 3) },
+      { type: 'move', unitId: 'e2', to: hex(6, 3) }, // e1's tile
+    ]);
   });
 
   it('does nothing without opponents', () => {

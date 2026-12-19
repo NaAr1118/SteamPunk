@@ -14,6 +14,7 @@ import {
   effectTiles,
   getUnit,
   markTiles,
+  unitAt,
 } from '../logic/battle';
 import { type CommandState, IDLE, type Orders, chooseAction, clickTile, livingOrders, setOrder } from '../logic/command';
 import { type Hex, hex, hexCorners, hexEquals, hexKey, hexToPixel, pixelToHex, rectangleField } from '../logic/hex';
@@ -99,6 +100,8 @@ export class BattleScene extends Phaser.Scene implements BattleController {
   private hovered: Hex | null = null;
   private origin = { x: 0, y: 0 };
   private overlay!: Phaser.GameObjects.Graphics;
+  /** Drawn above the unit icons: move arrows between adjacent tiles would be hidden under them. */
+  private overlayTop!: Phaser.GameObjects.Graphics;
   private unitSprites = new Map<string, Phaser.GameObjects.Container>();
   private ui?: BattleUIScene;
   private animating = false;
@@ -122,6 +125,7 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     this.computeOrigin(tiles);
     this.drawTiles(this.add.graphics());
     this.overlay = this.add.graphics();
+    this.overlayTop = this.add.graphics().setDepth(12);
     for (const u of this.state.units) this.unitSprites.set(u.id, this.createUnitSprite(u));
 
     this.input.on('pointermove', (p: Phaser.Input.Pointer) => {
@@ -230,16 +234,21 @@ export class BattleScene extends Phaser.Scene implements BattleController {
 
     await Promise.all([
       ...of('move').map((e) => this.tweenP(this.unitSprites.get(e.unitId), { ...this.tileCenter(e.to), duration: MOVE_MS })),
-      // Both units start toward the contested tile, bump, and go back.
-      ...of('blocked').map((e) => {
+      // A colliding unit starts toward the tile, bumps, and goes back; both sides show the damage.
+      ...of('collide').map(async (e) => {
         const from = this.tileCenter(e.from);
         const to = this.tileCenter(e.to);
-        return this.tweenP(this.unitSprites.get(e.unitId), {
-          x: from.x + (to.x - from.x) * 0.35,
-          y: from.y + (to.y - from.y) * 0.35,
+        const sprite = this.unitSprites.get(e.unitId);
+        await this.tweenP(sprite, {
+          x: from.x + (to.x - from.x) * 0.45,
+          y: from.y + (to.y - from.y) * 0.45,
           duration: MOVE_MS / 2,
           yoyo: true,
         });
+        await Promise.all([
+          this.popup(sprite, `충돌 -${e.damage}`, '#ffb35c', true),
+          e.hitId ? this.popup(this.unitSprites.get(e.hitId), `충돌 -${e.hitDamage}`, '#ffb35c', true) : Promise.resolve(),
+        ]);
       }),
     ]);
 
@@ -410,6 +419,7 @@ export class BattleScene extends Phaser.Scene implements BattleController {
   private drawOverlay(): void {
     const g = this.overlay;
     g.clear();
+    this.overlayTop.clear();
     const c = this.cmd;
 
     if (this.hovered && c.phase !== 'selected' && !this.animating) {
@@ -469,11 +479,16 @@ export class BattleScene extends Phaser.Scene implements BattleController {
         g.fillCircle(p.x, p.y, 5);
       };
       switch (o.type) {
-        case 'move':
-          line(o.to);
+        case 'move': {
+          const occupied = unitAt(this.state, o.to);
+          // Into an occupied tile: dashed, since it only works if that unit moves away.
+          if (occupied) this.dashedLine(g, from, this.tileCenter(o.to), tone.edge);
+          else line(o.to);
           g.lineStyle(2, tone.edge, 0.9);
           g.strokePoints(this.hexPoints(o.to, 6), true, true);
+          this.edgeArrow(this.overlayTop, from, this.tileCenter(o.to), tone.edge);
           break;
+        }
         case 'attack':
         case 'heal': {
           const t = getUnit(this.state, o.targetId);
@@ -496,6 +511,35 @@ export class BattleScene extends Phaser.Scene implements BattleController {
       g.lineStyle(2, COLORS.dark, 1);
       g.strokeCircle(from.x + 20, from.y + 14, 6);
     }
+  }
+
+  /** A chevron on the shared edge of two tiles, pointing from `a` to `b` (stays visible between unit icons). */
+  private edgeArrow(g: Phaser.GameObjects.Graphics, a: { x: number; y: number }, b: { x: number; y: number }, color: number): void {
+    const len = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+    const ux = (b.x - a.x) / len;
+    const uy = (b.y - a.y) / len;
+    const mx = (a.x + b.x) / 2 + ux * 4;
+    const my = (a.y + b.y) / 2 + uy * 4;
+    // A slim arrowhead (long, narrow) so its direction reads at a glance.
+    const tip = { x: mx + ux * 11, y: my + uy * 11 };
+    const l = { x: mx - ux * 9 - uy * 7, y: my - uy * 9 + ux * 7 };
+    const r = { x: mx - ux * 9 + uy * 7, y: my - uy * 9 - ux * 7 };
+    g.fillStyle(color, 1);
+    g.fillTriangle(tip.x, tip.y, l.x, l.y, r.x, r.y);
+    g.lineStyle(2, COLORS.dark, 1);
+    g.strokeTriangle(tip.x, tip.y, l.x, l.y, r.x, r.y);
+  }
+
+  private dashedLine(g: Phaser.GameObjects.Graphics, a: { x: number; y: number }, b: { x: number; y: number }, color: number): void {
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = Math.max(1, Math.floor(len / 10));
+    g.lineStyle(3, color, 0.9);
+    for (let i = 0; i < steps; i += 2) {
+      const t0 = i / steps;
+      const t1 = Math.min(1, (i + 1) / steps);
+      g.lineBetween(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0, a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1);
+    }
+    g.strokeCircle(b.x, b.y, 6);
   }
 
   private createUnitSprite(u: Unit): Phaser.GameObjects.Container {

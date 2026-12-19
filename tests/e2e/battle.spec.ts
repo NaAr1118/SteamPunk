@@ -134,3 +134,22 @@ test('clicking outside the range cancels the command', async ({ page }) => {
   expect(await b.command()).toEqual({ phase: 'idle' });
   expect(await b.zoom()).toBeCloseTo(1);
 });
+
+test('moving into an occupied tile: follows a unit that leaves, collides with one that stays', async ({ page }) => {
+  const b = battle(page);
+  const order = async (unit: readonly [number, number], to: readonly [number, number]) => {
+    await b.clickTile(...unit);
+    await b.clickButton('action-move');
+    await b.clickTile(...to);
+  };
+  await order(P.brawler, [2, 2]); // steps forward
+  await order(P.medic, P.brawler); // follows into the brawler's tile
+  await order(P.gunner, P.marker); // the marker stays: collision
+  expect(await b.orders()).toHaveLength(3);
+  await b.clickButton('start-combat');
+  await b.settle();
+  expect(await b.unit('p-brawler')).toMatchObject({ pos: { q: 2, r: 2 } });
+  expect(await b.unit('p-medic')).toMatchObject({ pos: { q: 1, r: 2 } });
+  expect(await b.unit('p-gunner')).toMatchObject({ pos: { q: 0, r: 3 }, hp: 9 });
+  expect(await b.unit('p-marker')).toMatchObject({ pos: { q: 0, r: 4 }, hp: 9 });
+});

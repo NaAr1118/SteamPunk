@@ -8,6 +8,8 @@ export type UnitKind = 'gunner' | 'brawler' | 'medic' | 'marker';
 
 /** 베기: hits the chosen direction and the two directions beside it, one tile out. */
 export const CLEAVE_DAMAGE = 3;
+/** 이동: a unit that collides goes back and takes this, and so does the unit it bumped into. */
+export const COLLISION_DAMAGE = 1;
 /** 치유: heals an ally (or itself) within this many tiles. */
 export const HEAL_AMOUNT = 3;
 export const HEAL_RANGE = 1;
@@ -128,11 +130,11 @@ function tilesWithin(s: BattleState, center: Hex, min: number, max: number): Hex
   return out;
 }
 
-/** Adjacent, existing, unoccupied tiles the unit may move to. */
+/** Adjacent tiles the unit may move to. Occupied tiles count: the move works if the tile empties this turn. */
 export function moveTargets(s: BattleState, unitId: string): Hex[] {
   const u = getUnit(s, unitId);
   if (!u) return [];
-  return hexNeighbors(u.pos).filter((h) => isTile(s, h) && !unitAt(s, h));
+  return hexNeighbors(u.pos).filter((h) => isTile(s, h));
 }
 
 /** Opponents the unit can hit with its ranged attack from where it stands. */
@@ -238,7 +240,6 @@ export function validateAction(s: BattleState, a: Action): string | null {
     case 'move':
       if (!isTile(s, a.to)) return 'target is not a tile';
       if (hexDistance(u.pos, a.to) !== 1) return 'target is not adjacent';
-      if (unitAt(s, a.to)) return 'target is occupied';
       return null;
     case 'attack': {
       const t = getUnit(s, a.targetId);
