@@ -10,7 +10,10 @@ import {
   canDo,
   cleaveTiles,
   healTargets,
+  isMarked,
   isOpponent,
+  leapTargets,
+  phaseIndex,
   markTiles,
   moveTargets,
   unitAt,
@@ -27,13 +30,24 @@ export function teamOrders(s: BattleState, team: Unit['team']): Action[] {
   const claimed = new Set<string>();
   const vacated = new Set<string>();
   const orders: Action[] = [];
-  for (const u of s.units.filter((x) => x.team === team).sort((a, b) => front(a) - front(b))) {
+  const mine = s.units.filter((x) => x.team === team);
+  // Teammates busy with a delayed action take no orders. A leap that happens this phase
+  // takes its target tile and frees the start tile.
+  for (const u of mine) {
+    const a = u.charge?.action;
+    if (a?.type === 'leap' && u.charge!.wait <= 1) {
+      claimed.add(hexKey(a.to));
+      vacated.add(hexKey(u.pos));
+    }
+  }
+  for (const u of mine.filter((x) => !x.charge).sort((a, b) => front(a) - front(b))) {
     const o = chooseOrder(s, u, claimed, vacated);
     if (!o) continue;
     if (o.type === 'move') {
       claimed.add(hexKey(o.to));
       vacated.add(hexKey(u.pos));
     }
+    if (o.type === 'leap') claimed.add(hexKey(o.to));
     orders.push(o);
   }
   // Keep the team's usual order for readability.
@@ -42,7 +56,7 @@ export function teamOrders(s: BattleState, team: Unit['team']): Action[] {
 }
 
 /** HP that actually stands between a unit and defeat, counting the damage-doubling mark. */
-const effectiveHp = (u: Unit) => (u.vulnerable > 0 ? u.hp / 2 : u.hp);
+const effectiveHp = (s: BattleState, u: Unit) => (isMarked(u, phaseIndex(s)) ? u.hp / 2 : u.hp);
 
 /**
  * `claimed`: tiles teammates already move into. `vacated`: tiles of teammates that move away,
@@ -55,7 +69,7 @@ export function chooseOrder(
   vacated: ReadonlySet<string> = new Set(),
 ): Action | null {
   const foes = s.units.filter((o) => isOpponent(u, o));
-  if (foes.length === 0) return null;
+  if (foes.length === 0 || u.charge) return null;
 
   if (canDo(u, 'heal')) {
     const hurt = healTargets(s, u.id)
@@ -67,7 +81,7 @@ export function chooseOrder(
   if (canDo(u, 'attack')) {
     const target = [...attackTargets(s, u.id)].sort(
       (a, b) =>
-        effectiveHp(a) - effectiveHp(b) ||
+        effectiveHp(s, a) - effectiveHp(s, b) ||
         hexDistance(u.pos, a.pos) - hexDistance(u.pos, b.pos) ||
         a.id.localeCompare(b.id),
     )[0];
@@ -81,8 +95,8 @@ export function chooseOrder(
   }
 
   if (canDo(u, 'mark')) {
-    // Only count foes that aren't already marked for longer than this turn.
-    const fresh = foes.filter((f) => f.vulnerable <= 1);
+    // Only count foes whose mark (if any) is gone by the time a new one would land (two phases from now).
+    const fresh = foes.filter((f) => !f.mark || f.mark.until <= phaseIndex(s) + 1);
     const covered = (c: Hex) => fresh.filter((f) => markTiles(s, c).some((h) => hexEquals(h, f.pos))).length;
     const best = bestBy(actionTargets(s, u.id, 'mark'), covered);
     if (best) return { type: 'mark', unitId: u.id, center: best };
@@ -90,10 +104,26 @@ export function chooseOrder(
 
   // Close in on the nearest foe, into an empty tile or one a teammate is leaving (never bump on purpose).
   const distToFoe = (h: Hex) => Math.min(...foes.map((f) => hexDistance(h, f.pos)));
+  const free = (h: Hex) => !claimed.has(hexKey(h)) && (!unitAt(s, h) || vacated.has(hexKey(h)));
+
+  // Far from every foe: leap when it gets at least two tiles closer, to an empty tile.
+  if (canDo(u, 'leap') && distToFoe(u.pos) >= 3) {
+    let best: Hex | null = null;
+    let bestDist = distToFoe(u.pos) - 1;
+    for (const h of leapTargets(s, u.id)) {
+      if (!free(h) || unitAt(s, h)) continue; // land on an empty tile only
+      const d = distToFoe(h);
+      if (d >= 1 && d < bestDist) {
+        best = h;
+        bestDist = d;
+      }
+    }
+    if (best) return { type: 'leap', unitId: u.id, to: best };
+  }
   let step: Hex | null = null;
   let bestDist = distToFoe(u.pos);
   for (const h of moveTargets(s, u.id)) {
-    if (claimed.has(hexKey(h)) || (unitAt(s, h) && !vacated.has(hexKey(h)))) continue;
+    if (!free(h)) continue;
     const d = distToFoe(h);
     if (d < bestDist) {
       step = h;

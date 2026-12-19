@@ -8,12 +8,19 @@ import {
   HEAL_AMOUNT,
   HEAL_RANGE,
   KINDS,
+  LEAP_MIN,
+  LEAP_RANGE,
   MARK_RADIUS,
   MARK_RANGE,
-  MARK_TURNS,
+  MARK_PHASES,
   type Outcome,
+  PHASES_PER_TURN,
   type Unit,
+  actionDelay,
   getUnit,
+  isMarked,
+  markPhasesLeft,
+  phaseIndex,
 } from '../logic/battle';
 import { canChoose } from '../logic/command';
 import type { BattleController } from './BattleScene';
@@ -27,9 +34,10 @@ const SLIDE_MS = 300;
 const TARGET_HINT: Record<ActionType, string> = {
   move: '이동: 인접 타일을 고르세요 (캐릭터가 비켜 주면 들어감)',
   attack: '공격: 범위 안의 적을 고르세요',
+  leap: `도약: ${LEAP_MIN}~${LEAP_RANGE}칸 거리의 타일을 고르세요 (1페이즈 대기 후 착지, 막히면 옆 칸)`,
   cleave: '베기: 방향을 고르세요 (그 방향과 양옆 1칸)',
   heal: '치유: 1칸 안의 아군을 고르세요',
-  mark: '표식: 2칸 안의 타일을 고르세요 (주변 1칸의 적이 다음 턴부터 3턴간 피해 2배)',
+  mark: '표식: 2칸 안의 타일을 고르세요 (1페이즈 뒤 표식, 그다음 페이즈부터 3페이즈간 피해 2배)',
 };
 
 const RESULT_TEXT: Record<Exclude<Outcome, 'ongoing'>, string> = {
@@ -51,6 +59,8 @@ interface Button {
 export class BattleUIScene extends Phaser.Scene {
   private ctl!: BattleController;
   private turnText!: Phaser.GameObjects.Text;
+  private phasePips!: Phaser.GameObjects.Graphics;
+  private phaseText!: Phaser.GameObjects.Text;
   private hintText!: Phaser.GameObjects.Text;
   private leftPanel!: Phaser.GameObjects.Container;
   private rightPanel!: Phaser.GameObjects.Container;
@@ -77,6 +87,11 @@ export class BattleUIScene extends Phaser.Scene {
     this.turnText = this.add
       .text(24, 18, '', { fontFamily: FONT, fontSize: '28px', color: COLORS.text })
       .setStroke('#1b140e', 4);
+    this.phasePips = this.add.graphics({ x: 26, y: 66 });
+    this.phaseText = this.add
+      .text(26 + PHASES_PER_TURN * 22, 66, '', { fontFamily: FONT, fontSize: '15px', color: COLORS.dimText })
+      .setOrigin(0, 0.5)
+      .setStroke('#1b140e', 3);
     this.hintText = this.add
       .text(width / 2, 30, '', { fontFamily: FONT, fontSize: '18px', color: COLORS.dimText })
       .setOrigin(0.5)
@@ -101,22 +116,37 @@ export class BattleUIScene extends Phaser.Scene {
   render(): void {
     const battle = this.ctl.battle();
     const cmd = this.ctl.command();
-    const unit = cmd.phase === 'idle' ? undefined : getUnit(battle, cmd.unitId);
+    const unit = cmd.mode === 'idle' ? undefined : getUnit(battle, cmd.unitId);
 
     this.turnText.setText(`턴 ${battle.turn}`);
+    this.phaseText.setText(`페이즈 ${battle.phase}/${PHASES_PER_TURN}`);
+    this.drawPhasePips(battle.phase);
     this.hintText.setText(this.hint(battle));
 
-    if (cmd.phase === 'selected' && unit) this.fillPanels(battle, unit);
-    this.slidePanels(cmd.phase === 'selected');
+    if (cmd.mode === 'selected' && unit) this.fillPanels(battle, unit);
+    this.slidePanels(cmd.mode === 'selected');
 
     const result = this.ctl.outcome();
-    this.confirmButton.root.setVisible(cmd.phase === 'idle' && result === 'ongoing' && !this.ctl.busy());
-    this.setEnabled(this.confirmButton, this.ctl.orders().size > 0);
+    this.confirmButton.root.setVisible(cmd.mode === 'idle' && result === 'ongoing' && !this.ctl.busy());
+    this.setEnabled(this.confirmButton, this.ctl.canStart());
 
     const showResult = result !== 'ongoing' && !this.ctl.busy();
     this.resultLayer.setVisible(showResult);
     (this.resultLayer.getByName('blocker') as Phaser.GameObjects.Rectangle).input!.enabled = showResult;
     if (showResult) this.resultText.setText(RESULT_TEXT[result as Exclude<Outcome, 'ongoing'>]);
+  }
+
+  /** One gear-like pip per phase of the turn: done, current, still to come. */
+  private drawPhasePips(phase: number): void {
+    const g = this.phasePips;
+    g.clear();
+    for (let i = 1; i <= PHASES_PER_TURN; i++) {
+      const x = 8 + (i - 1) * 22;
+      g.fillStyle(i < phase ? COLORS.copper : i === phase ? COLORS.brass : COLORS.dark, 1);
+      g.fillCircle(x, 0, 7);
+      g.lineStyle(2, i === phase ? 0xfff3c4 : COLORS.tileEdge, 1);
+      g.strokeCircle(x, 0, 7);
+    }
   }
 
   /** Screen position and state of a named button, for tests. */
@@ -138,17 +168,22 @@ export class BattleUIScene extends Phaser.Scene {
 
   private hint(battle: BattleState): string {
     const cmd = this.ctl.command();
-    switch (cmd.phase) {
+    switch (cmd.mode) {
       case 'idle': {
         if (this.ctl.busy()) return '전투 중...';
         if (this.ctl.outcome() !== 'ongoing') return '';
-        const total = battle.units.filter((u) => u.team === 'player').length;
-        const given = [...this.ctl.orders().keys()].filter((id) => getUnit(battle, id)).length;
-        return given === 0
-          ? `명령 0/${total} · 캐릭터를 클릭해 행동을 정하세요`
-          : `명령 ${given}/${total} · 다 정했으면 전투 시작을 누르세요`;
+        // Units waiting on a delayed action take no orders this phase.
+        const free = battle.units.filter((u) => u.team === 'player' && !u.charge);
+        const waiting = battle.units.filter((u) => u.team === 'player' && u.charge).length;
+        const given = free.filter((u) => this.ctl.orders().has(u.id)).length;
+        const wait = waiting > 0 ? ` · 대기 중 ${waiting}` : '';
+        return given === 0 && !this.ctl.canStart()
+          ? `명령 0/${free.length}${wait} · 캐릭터를 클릭해 행동을 정하세요`
+          : `명령 ${given}/${free.length}${wait} · 다 정했으면 전투 시작을 누르세요`;
       }
       case 'selected': {
+        const busy = getUnit(battle, cmd.unitId)?.charge;
+        if (busy) return `${ACTION_LABELS[busy.action.type]} 대기 중: 다음 페이즈에 실행되므로 이번 페이즈에는 명령할 수 없습니다`;
         const current = this.ctl.orders().get(cmd.unitId);
         return current ? `명령할 행동을 고르세요 (현재 명령: ${ACTION_LABELS[current.type]})` : '명령할 행동을 고르세요';
       }
@@ -159,6 +194,12 @@ export class BattleUIScene extends Phaser.Scene {
 
   /** One-line description of an action for this unit. */
   private describe(unit: Unit, action: ActionType): string {
+    const wait = actionDelay(unit.kind, action);
+    const base = this.describeEffect(unit, action);
+    return wait > 0 ? `${base} · ${wait}페이즈 대기` : base;
+  }
+
+  private describeEffect(unit: Unit, action: ActionType): string {
     switch (action) {
       case 'move':
         return `인접 타일로 1칸 · 막히면 충돌 피해 ${COLLISION_DAMAGE}`;
@@ -171,7 +212,9 @@ export class BattleUIScene extends Phaser.Scene {
       case 'heal':
         return `${HEAL_RANGE}칸 안의 아군 · 체력 +${HEAL_AMOUNT}`;
       case 'mark':
-        return `${MARK_RANGE}칸 안 지점의 주변 ${MARK_RADIUS}칸 적 · 다음 턴부터 ${MARK_TURNS}턴 피해 2배`;
+        return `${MARK_RANGE}칸 안 지점의 주변 ${MARK_RADIUS}칸 적 · 다음 페이즈부터 ${MARK_PHASES}페이즈 피해 2배`;
+      case 'leap':
+        return `${LEAP_MIN}~${LEAP_RANGE}칸 거리로 뛰어넘기 · 막히면 옆 칸, 충돌 피해 ${COLLISION_DAMAGE}`;
     }
   }
 
@@ -243,11 +286,17 @@ export class BattleUIScene extends Phaser.Scene {
       .text(cx, 152, unit.name, { fontFamily: FONT, fontSize: '22px', color: COLORS.lightText })
       .setOrigin(0.5, 0);
     const order = this.ctl.orders().get(unit.id);
+    const now = phaseIndex(battle);
+    const status = isMarked(unit, now)
+      ? `피해 2배 (${markPhasesLeft(unit, now)}페이즈)`
+      : unit.mark
+        ? '피해 2배 (예정)'
+        : '정상';
     const rows: [string, string][] = [
       ['역할', KINDS[unit.kind].role],
       ['체력', `${unit.hp} / ${unit.maxHp}`],
-      ['상태', unit.vulnerable > 0 ? `피해 2배 (${unit.vulnerable}턴)` : '정상'],
-      ['명령', order ? ACTION_LABELS[order.type] : '없음'],
+      ['상태', status],
+      ['명령', unit.charge ? `${ACTION_LABELS[unit.charge.action.type]} 대기 중` : order ? ACTION_LABELS[order.type] : '없음'],
     ];
     const lines = rows.flatMap(([k, v], i) => [
       this.add.text(34, 200 + i * 30, k, { fontFamily: FONT, fontSize: '16px', color: COLORS.dimText }),

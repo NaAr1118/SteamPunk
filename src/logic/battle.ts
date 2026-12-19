@@ -16,8 +16,16 @@ export const HEAL_RANGE = 1;
 /** 표식: pick a tile within MARK_RANGE; enemies within MARK_RADIUS of it take double damage. */
 export const MARK_RANGE = 2;
 export const MARK_RADIUS = 1;
-/** Turns the mark lasts, starting from the turn after it is applied. */
-export const MARK_TURNS = 3;
+/** Phases the mark lasts, starting from the phase after it is applied. */
+export const MARK_PHASES = 3;
+/** 도약: jump to a tile this many tiles away (inclusive), over anything in between. */
+export const LEAP_MIN = 2;
+export const LEAP_RANGE = 3;
+
+// --- time --------------------------------------------------------------------
+
+/** A turn is made of this many phases. Every unit can act once per phase. */
+export const PHASES_PER_TURN = 5;
 
 export interface KindInfo {
   readonly name: string;
@@ -26,15 +34,43 @@ export interface KindInfo {
   readonly actions: readonly ActionType[];
   /** Single-target ranged attack, for kinds that have 'attack'. */
   readonly attack?: { readonly range: number; readonly damage: number };
+  /**
+   * Actions that wait before they happen: the unit is busy for this many phases after the order,
+   * then the action is carried out (see `Unit.charge`). Actions not listed happen right away.
+   */
+  readonly delays?: Partial<Record<ActionType, number>>;
 }
 
 /** The four kinds of character. Both teams use the same kinds. */
 export const KINDS: Record<UnitKind, KindInfo> = {
-  gunner: { name: '사수', role: '원거리 공격', maxHp: 10, actions: ['move', 'attack'], attack: { range: 3, damage: 5 } },
-  brawler: { name: '투사', role: '근접 광역', maxHp: 10, actions: ['move', 'cleave'] },
+  gunner: {
+    name: '사수',
+    role: '원거리 공격',
+    maxHp: 10,
+    actions: ['move', 'attack'],
+    attack: { range: 3, damage: 7 },
+    delays: { attack: 1 },
+  },
+  brawler: { name: '투사', role: '근접 광역', maxHp: 10, actions: ['move', 'leap', 'cleave'], delays: { leap: 1 } },
   medic: { name: '의무관', role: '회복 지원', maxHp: 10, actions: ['move', 'attack', 'heal'], attack: { range: 2, damage: 2 } },
-  marker: { name: '표식술사', role: '약화 표식', maxHp: 10, actions: ['move', 'mark'] },
+  marker: { name: '표식술사', role: '약화 표식', maxHp: 10, actions: ['move', 'mark'], delays: { mark: 1 } },
 };
+
+/** Phases a unit of this kind waits before the action happens (0 = right away). */
+export const actionDelay = (kind: UnitKind, type: ActionType): number => KINDS[kind].delays?.[type] ?? 0;
+
+/** Double damage taken from phase `from` through phase `until` (inclusive), counted with phaseIndex. */
+export interface Mark {
+  readonly from: number;
+  readonly until: number;
+}
+
+/** An order that is waiting to happen. It is carried out in the phase where `wait` reaches 0. */
+export interface Charge {
+  readonly action: Action;
+  /** Phases left before it happens (1 = next phase). */
+  readonly wait: number;
+}
 
 export interface Unit {
   readonly id: string;
@@ -44,12 +80,16 @@ export interface Unit {
   readonly pos: Hex;
   readonly hp: number;
   readonly maxHp: number;
-  /** Turns left of taking double damage (0 = not marked). */
-  readonly vulnerable: number;
+  /** Damage-doubling mark, or null. It may be pending (starts on a later turn). */
+  readonly mark: Mark | null;
+  /** A delayed order in progress, or null. A charging unit cannot take other orders. */
+  readonly charge: Charge | null;
 }
 
 export interface BattleState {
   readonly turn: number;
+  /** 1..PHASES_PER_TURN. Every unit acts once per phase; after the last phase the next turn starts. */
+  readonly phase: number;
   /** Keys (hexKey) of tiles that exist on the field. */
   readonly tiles: ReadonlySet<string>;
   /** Living units only: defeated units are removed. */
@@ -63,17 +103,20 @@ export type Action =
   /** `toward` is the adjacent tile in the chosen direction. */
   | { type: 'cleave'; unitId: string; toward: Hex }
   | { type: 'heal'; unitId: string; targetId: string }
-  | { type: 'mark'; unitId: string; center: Hex };
+  | { type: 'mark'; unitId: string; center: Hex }
+  /** 도약: jump to `to`, LEAP_MIN..LEAP_RANGE tiles away. */
+  | { type: 'leap'; unitId: string; to: Hex };
 export type ActionType = Action['type'];
 
 /**
- * Who an action's effect lands on. A turn resolves in this order:
+ * Who an action's effect lands on. A phase resolves in these steps, in this order:
  * self (moves, self buffs) -> ally (heals, ally buffs) -> opponent (attacks and other actions on enemies or tiles).
  */
-export type ActionPhase = 'self' | 'ally' | 'opponent';
-export const PHASE_ORDER: readonly ActionPhase[] = ['self', 'ally', 'opponent'];
-export const ACTION_PHASE: Record<ActionType, ActionPhase> = {
+export type ActionStep = 'self' | 'ally' | 'opponent';
+export const STEP_ORDER: readonly ActionStep[] = ['self', 'ally', 'opponent'];
+export const ACTION_STEP: Record<ActionType, ActionStep> = {
   move: 'self',
+  leap: 'self',
   heal: 'ally',
   attack: 'opponent',
   cleave: 'opponent',
@@ -87,9 +130,10 @@ export const ACTION_LABELS: Record<ActionType, string> = {
   cleave: '베기',
   heal: '치유',
   mark: '표식',
+  leap: '도약',
 };
 
-export type UnitSetup = Pick<Unit, 'id' | 'kind' | 'team' | 'pos'> & Partial<Pick<Unit, 'name' | 'hp' | 'vulnerable'>>;
+export type UnitSetup = Pick<Unit, 'id' | 'kind' | 'team' | 'pos'> & Partial<Pick<Unit, 'name' | 'hp' | 'mark' | 'charge'>>;
 
 export function createBattle(tiles: readonly Hex[], units: readonly UnitSetup[]): BattleState {
   const tileSet = new Set(tiles.map(hexKey));
@@ -102,10 +146,11 @@ export function createBattle(tiles: readonly Hex[], units: readonly UnitSetup[])
   }
   return {
     turn: 1,
+    phase: 1,
     tiles: tileSet,
     units: units.map((u) => {
       const info = KINDS[u.kind];
-      return { name: info.name, vulnerable: 0, ...u, maxHp: info.maxHp, hp: u.hp ?? info.maxHp };
+      return { name: info.name, mark: null, charge: null, ...u, maxHp: info.maxHp, hp: u.hp ?? info.maxHp };
     }),
   };
 }
@@ -119,6 +164,21 @@ export const isTile = (s: BattleState, h: Hex): boolean => s.tiles.has(hexKey(h)
 export const isOpponent = (a: Unit, b: Unit): boolean => a.team !== b.team;
 
 export const canDo = (u: Unit, type: ActionType): boolean => KINDS[u.kind].actions.includes(type);
+
+/** Phases counted from the start of the battle across turns: turn 1 phase 1 is 1, turn 2 phase 1 is PHASES_PER_TURN + 1. */
+export const phaseIndex = (s: Pick<BattleState, 'turn' | 'phase'>): number => (s.turn - 1) * PHASES_PER_TURN + s.phase;
+
+/** Whether the unit takes double damage during phase `now` (a phaseIndex). */
+export const isMarked = (u: Unit, now: number): boolean => !!u.mark && u.mark.from <= now && now <= u.mark.until;
+
+/** Phases of double damage left, counting the current one (0 if not marked or not started yet). */
+export const markPhasesLeft = (u: Unit, now: number): number => (isMarked(u, now) ? u.mark!.until - now + 1 : 0);
+
+/** A mark placed during phase `now` (refreshing any mark the unit already has). */
+export const applyMark = (current: Mark | null, now: number): Mark => ({
+  from: Math.min(current?.from ?? Infinity, now + 1),
+  until: now + MARK_PHASES,
+});
 
 function tilesWithin(s: BattleState, center: Hex, min: number, max: number): Hex[] {
   const out: Hex[] = [];
@@ -164,10 +224,39 @@ export function markTiles(s: BattleState, center: Hex): Hex[] {
   return tilesWithin(s, center, 0, MARK_RADIUS);
 }
 
+/** Tiles a leap can land on (occupied ones included: the leaper lands beside a unit standing there). */
+export function leapTargets(s: BattleState, unitId: string): Hex[] {
+  const u = getUnit(s, unitId);
+  if (!u) return [];
+  return tilesWithin(s, u.pos, LEAP_MIN, LEAP_RANGE);
+}
+
+/**
+ * Where a leap from `from` aimed at `to` comes down, given the tiles that are taken when it lands.
+ * Free target: lands there. Taken: the free tile next to the target nearest the start
+ * (ties: nearer the straight line from start to target, then HEX_DIRECTIONS order).
+ * Everything next to the target taken: back at the start.
+ */
+export function leapLanding(s: BattleState, from: Hex, to: Hex, taken: ReadonlySet<string>): Hex {
+  if (!taken.has(hexKey(to))) return to;
+  const xy = (h: Hex) => ({ x: Math.sqrt(3) * (h.q + h.r / 2), y: 1.5 * h.r });
+  const a = xy(from);
+  const b = xy(to);
+  const offLine = (h: Hex) => {
+    const p = xy(h);
+    const d = Math.abs((b.x - a.x) * (a.y - p.y) - (a.x - p.x) * (b.y - a.y)) / Math.hypot(b.x - a.x, b.y - a.y);
+    return Math.round(d * 1e6); // equal distances must compare equal
+  };
+  const options = HEX_DIRECTIONS.map((d, i) => ({ h: hexAdd(to, d), i }))
+    .filter(({ h }) => isTile(s, h) && !taken.has(hexKey(h)))
+    .sort((x, y) => hexDistance(from, x.h) - hexDistance(from, y.h) || offLine(x.h) - offLine(y.h) || x.i - y.i);
+  return options[0]?.h ?? from;
+}
+
 /** Tiles that can be picked as the target of an action. */
 export function actionTargets(s: BattleState, unitId: string, type: ActionType): Hex[] {
   const u = getUnit(s, unitId);
-  if (!u || !canDo(u, type)) return [];
+  if (!u || !canDo(u, type) || u.charge) return [];
   switch (type) {
     case 'move':
       return moveTargets(s, unitId);
@@ -179,13 +268,15 @@ export function actionTargets(s: BattleState, unitId: string, type: ActionType):
       return healTargets(s, unitId).map((o) => o.pos);
     case 'mark':
       return tilesWithin(s, u.pos, 0, MARK_RANGE);
+    case 'leap':
+      return leapTargets(s, unitId);
   }
 }
 
 /** Tiles shown as the action's reach (may be larger than the pickable targets). */
 export function actionArea(s: BattleState, unitId: string, type: ActionType): Hex[] {
   const u = getUnit(s, unitId);
-  if (!u || !canDo(u, type)) return [];
+  if (!u || !canDo(u, type) || u.charge) return [];
   switch (type) {
     case 'attack':
       return tilesWithin(s, u.pos, 1, KINDS[u.kind].attack?.range ?? 0);
@@ -228,6 +319,8 @@ export function buildAction(s: BattleState, type: ActionType, unitId: string, ta
       return { type, unitId, targetId: targetId() };
     case 'mark':
       return { type, unitId, center: target };
+    case 'leap':
+      return { type, unitId, to: target };
   }
 }
 
@@ -236,6 +329,7 @@ export function validateAction(s: BattleState, a: Action): string | null {
   const u = getUnit(s, a.unitId);
   if (!u) return 'unknown unit';
   if (!canDo(u, a.type)) return 'unit cannot do that';
+  if (u.charge) return 'unit is busy with a delayed action';
   switch (a.type) {
     case 'move':
       if (!isTile(s, a.to)) return 'target is not a tile';
@@ -262,6 +356,12 @@ export function validateAction(s: BattleState, a: Action): string | null {
       if (!isTile(s, a.center)) return 'target is not a tile';
       if (hexDistance(u.pos, a.center) > MARK_RANGE) return 'target is out of range';
       return null;
+    case 'leap': {
+      if (!isTile(s, a.to)) return 'target is not a tile';
+      const d = hexDistance(u.pos, a.to);
+      if (d < LEAP_MIN || d > LEAP_RANGE) return 'target is out of range';
+      return null;
+    }
   }
 }
 

@@ -14,6 +14,7 @@ export const COLORS = {
   mark: 0xa45cff,
   heal: 0x7fe07a,
   cleave: 0xff9a3c,
+  leap: 0xf5f0e0,
   hpPlayer: 0x7fc46a,
   hpEnemy: 0xe0533a,
   targetFill: 0xc9973f,
