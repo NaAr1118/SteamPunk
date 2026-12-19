@@ -1,37 +1,97 @@
-// Enemy decision making. Simple on purpose: attack if anyone is in range, otherwise close in.
-import { type Action, type BattleState, type Unit, attackTargets, isOpponent, moveTargets } from './battle';
-import { type Hex, hexDistance } from './hex';
+// Enemy decision making. Simple and deterministic on purpose:
+// each kind uses its own action when it would do something useful, otherwise it closes in.
+import {
+  type Action,
+  type BattleState,
+  HEAL_AMOUNT,
+  type Unit,
+  actionTargets,
+  attackTargets,
+  canDo,
+  cleaveTiles,
+  healTargets,
+  isOpponent,
+  markTiles,
+  moveTargets,
+} from './battle';
+import { type Hex, hexDistance, hexEquals, hexKey } from './hex';
 
 /** Orders for every unit of a team, decided from the state at the start of the turn. */
 export function teamOrders(s: BattleState, team: Unit['team']): Action[] {
-  return s.units.filter((u) => u.team === team).flatMap((u) => {
-    const o = chooseOrder(s, u);
-    return o ? [o] : [];
-  });
+  const claimed = new Set<string>();
+  const orders: Action[] = [];
+  for (const u of s.units.filter((x) => x.team === team)) {
+    const o = chooseOrder(s, u, claimed);
+    if (!o) continue;
+    if (o.type === 'move') claimed.add(hexKey(o.to));
+    orders.push(o);
+  }
+  return orders;
 }
 
-export function chooseOrder(s: BattleState, u: Unit): Action | null {
-  if (u.actions.includes('attack')) {
-    // Weakest target first, then nearest, then by id for determinism.
+/** HP that actually stands between a unit and defeat, counting the damage-doubling mark. */
+const effectiveHp = (u: Unit) => (u.vulnerable > 0 ? u.hp / 2 : u.hp);
+
+export function chooseOrder(s: BattleState, u: Unit, claimed: ReadonlySet<string> = new Set()): Action | null {
+  const foes = s.units.filter((o) => isOpponent(u, o));
+  if (foes.length === 0) return null;
+
+  if (canDo(u, 'heal')) {
+    const hurt = healTargets(s, u.id)
+      .filter((a) => a.maxHp - a.hp >= HEAL_AMOUNT)
+      .sort((a, b) => a.hp - b.hp || a.id.localeCompare(b.id))[0];
+    if (hurt) return { type: 'heal', unitId: u.id, targetId: hurt.id };
+  }
+
+  if (canDo(u, 'attack')) {
     const target = [...attackTargets(s, u.id)].sort(
-      (a, b) => a.hp - b.hp || hexDistance(u.pos, a.pos) - hexDistance(u.pos, b.pos) || a.id.localeCompare(b.id),
+      (a, b) =>
+        effectiveHp(a) - effectiveHp(b) ||
+        hexDistance(u.pos, a.pos) - hexDistance(u.pos, b.pos) ||
+        a.id.localeCompare(b.id),
     )[0];
     if (target) return { type: 'attack', unitId: u.id, targetId: target.id };
   }
-  if (u.actions.includes('move')) {
-    const foes = s.units.filter((o) => isOpponent(u, o));
-    if (foes.length === 0) return null;
-    const distToFoe = (h: Hex) => Math.min(...foes.map((f) => hexDistance(h, f.pos)));
-    let best: Hex | null = null;
-    let bestDist = distToFoe(u.pos);
-    for (const h of moveTargets(s, u.id)) {
-      const d = distToFoe(h);
-      if (d < bestDist) {
-        best = h;
-        bestDist = d;
-      }
-    }
-    if (best) return { type: 'move', unitId: u.id, to: best };
+
+  if (canDo(u, 'cleave')) {
+    const hitsToward = (t: Hex) => foes.filter((f) => cleaveTiles(s, u.pos, t).some((h) => hexEquals(h, f.pos))).length;
+    const best = bestBy(actionTargets(s, u.id, 'cleave'), hitsToward);
+    if (best) return { type: 'cleave', unitId: u.id, toward: best };
   }
-  return null;
+
+  if (canDo(u, 'mark')) {
+    // Only count foes that aren't already marked for longer than this turn.
+    const fresh = foes.filter((f) => f.vulnerable <= 1);
+    const covered = (c: Hex) => fresh.filter((f) => markTiles(s, c).some((h) => hexEquals(h, f.pos))).length;
+    const best = bestBy(actionTargets(s, u.id, 'mark'), covered);
+    if (best) return { type: 'mark', unitId: u.id, center: best };
+  }
+
+  // Close in on the nearest foe.
+  const distToFoe = (h: Hex) => Math.min(...foes.map((f) => hexDistance(h, f.pos)));
+  let step: Hex | null = null;
+  let bestDist = distToFoe(u.pos);
+  for (const h of moveTargets(s, u.id)) {
+    if (claimed.has(hexKey(h))) continue;
+    const d = distToFoe(h);
+    if (d < bestDist) {
+      step = h;
+      bestDist = d;
+    }
+  }
+  return step ? { type: 'move', unitId: u.id, to: step } : null;
+}
+
+/** The option with the highest positive score (first one wins ties), or null if none scores. */
+function bestBy(options: Hex[], score: (h: Hex) => number): Hex | null {
+  let best: Hex | null = null;
+  let top = 0;
+  for (const h of options) {
+    const v = score(h);
+    if (v > top) {
+      best = h;
+      top = v;
+    }
+  }
+  return best;
 }

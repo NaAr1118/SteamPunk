@@ -14,6 +14,7 @@ const battle = (page: Page) => {
   return {
     state: () => page.evaluate(() => (window as any).__BATTLE__.state() as State),
     command: () => page.evaluate(() => (window as any).__BATTLE__.command()),
+    orders: () => page.evaluate(() => (window as any).__BATTLE__.orders()),
     outcome: () => page.evaluate(() => (window as any).__BATTLE__.outcome() as string),
     unit: async (id: string) => (await page.evaluate(() => (window as any).__BATTLE__.state() as State)).units.find((u) => u.id === id),
     zoom: () => page.evaluate(() => (window as any).__BATTLE__.zoom() as number),
@@ -40,96 +41,95 @@ test.beforeEach(async ({ page }) => {
   await page.waitForFunction(() => (window as any).__GAME_READY__ === true);
 });
 
-test('select -> 이동 -> pick tile -> 전투 시작: player and enemy move at the same time', async ({ page }) => {
+// Starting positions (axial q, r).
+const P = { medic: [1, 1], brawler: [1, 2], gunner: [0, 3], marker: [0, 4] } as const;
+
+test('four kinds on each side; give orders to several characters, then 전투 시작 runs them all', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   const b = battle(page);
-  expect(await b.unit('hero')).toMatchObject({ pos: { q: 3, r: 3 }, hp: 10 });
-  expect(await b.unit('automaton')).toMatchObject({ pos: { q: 7, r: 3 }, hp: 10 });
+  const units = (await b.state()).units;
+  expect(units.filter((u) => u.id.startsWith('p-'))).toHaveLength(4);
+  expect(units.filter((u) => u.id.startsWith('e-'))).toHaveLength(4);
+  const enemiesBefore = units.filter((u) => u.id.startsWith('e-')).map((u) => u.pos);
 
-  // Clicking the character selects it, zooms to 150% and opens the panels.
-  await b.clickTile(3, 3);
-  await b.settle();
-  expect(await b.command()).toEqual({ phase: 'selected', unitId: 'hero' });
-  expect(await b.zoom()).toBeCloseTo(1.5);
-  expect(await b.button('action-move')).toMatchObject({ enabled: true });
-  // The enemy is 4 tiles away: out of attack range.
-  expect(await b.button('action-attack')).toMatchObject({ enabled: false });
-
-  // 이동 closes the panels, zooms back out and shows the range.
-  await b.clickButton('action-move');
-  await b.settle();
-  expect(await b.command()).toMatchObject({ phase: 'targeting', action: 'move', target: null });
-  expect(await b.zoom()).toBeCloseTo(1);
+  // 전투 시작 is shown but disabled until at least one order is given.
   expect(await b.button('start-combat')).toMatchObject({ enabled: false });
 
-  await b.clickTile(4, 3);
-  expect(await b.command()).toMatchObject({ phase: 'targeting', target: { q: 4, r: 3 } });
+  // 사수: select (zooms + panels), no enemy in range yet, so 공격 is disabled. Order a move.
+  await b.clickTile(...P.gunner);
+  await b.settle();
+  expect(await b.zoom()).toBeCloseTo(1.5);
+  expect(await b.button('action-attack')).toMatchObject({ enabled: false });
+  await b.clickButton('action-move');
+  await b.settle();
+  expect(await b.zoom()).toBeCloseTo(1);
+  await b.clickTile(1, 3);
+  expect(await b.command()).toEqual({ phase: 'idle' });
+  expect(await b.orders()).toEqual([{ type: 'move', unitId: 'p-gunner', to: { q: 1, r: 3 } }]);
   expect(await b.button('start-combat')).toMatchObject({ enabled: true });
 
-  // 전투 시작: both move together, then the next turn starts.
+  // 투사 has 이동 and 베기.
+  await b.clickTile(...P.brawler);
+  await b.settle();
+  expect(await b.button('action-cleave')).toMatchObject({ enabled: true });
+  expect(await b.button('action-attack')).toBeNull();
+  await b.clickButton('action-move');
+  await b.clickTile(2, 2);
+  expect(await b.orders()).toHaveLength(2);
+  await page.screenshot({ path: 'test-results/battle-orders.png' });
+
   await b.clickButton('start-combat');
   await b.settle();
-  expect(await b.unit('hero')).toMatchObject({ pos: { q: 4, r: 3 } });
-  expect(await b.unit('automaton')).toMatchObject({ pos: { q: 6, r: 3 } });
   expect((await b.state()).turn).toBe(2);
+  expect(await b.unit('p-gunner')).toMatchObject({ pos: { q: 1, r: 3 } });
+  expect(await b.unit('p-brawler')).toMatchObject({ pos: { q: 2, r: 2 } });
+  // Characters without orders stay put; enemies acted in the same turn.
+  expect(await b.unit('p-medic')).toMatchObject({ pos: { q: 1, r: 1 } });
+  const enemiesAfter = (await b.state()).units.filter((u) => u.id.startsWith('e-')).map((u) => u.pos);
+  expect(enemiesAfter).not.toEqual(enemiesBefore);
+  expect(await b.orders()).toEqual([]);
   expect(errors).toEqual([]);
 });
 
-test('attack deals 5 damage; enemies attack back at the same time', async ({ page }) => {
+test('표식, 치유 and 베기 orders; an order can be replaced', async ({ page }) => {
   const b = battle(page);
-  // Turn 1: close in (enemy closes in too).
-  await b.clickTile(3, 3);
+
+  await b.clickTile(...P.marker);
+  await b.clickButton('action-mark');
+  await b.clickTile(2, 4);
+  expect(await b.orders()).toEqual([{ type: 'mark', unitId: 'p-marker', center: { q: 2, r: 4 } }]);
+
+  await b.clickTile(...P.medic);
+  await b.clickButton('action-heal');
+  await b.clickTile(...P.medic); // heal itself
+  await b.clickTile(...P.brawler);
+  await b.clickButton('action-cleave');
+  await b.clickTile(2, 2);
+  expect(await b.orders()).toContainEqual({ type: 'heal', unitId: 'p-medic', targetId: 'p-medic' });
+  expect(await b.orders()).toContainEqual({ type: 'cleave', unitId: 'p-brawler', toward: { q: 2, r: 2 } });
+
+  // Picking another action replaces the marker's order.
+  await b.clickTile(...P.marker);
   await b.clickButton('action-move');
-  await b.clickTile(4, 3);
-  await b.clickButton('start-combat');
-
-  // Turn 2: the enemy is 2 tiles away. Attack it.
-  await b.clickTile(4, 3);
-  await b.settle();
-  expect(await b.button('action-attack')).toMatchObject({ enabled: true });
-  await b.clickButton('action-attack');
-  await b.clickTile(5, 3); // empty tile inside the range: ignored
-  expect(await b.command()).toMatchObject({ phase: 'targeting', action: 'attack', target: null });
-  await b.clickTile(6, 3);
-  expect(await b.command()).toMatchObject({ target: { q: 6, r: 3 } });
-  await page.screenshot({ path: 'test-results/battle-attack-target.png' });
-  await b.clickButton('start-combat');
-  await b.settle();
-  expect(await b.unit('hero')).toMatchObject({ hp: 5 });
-  expect(await b.unit('automaton')).toMatchObject({ hp: 5 });
-  expect((await b.state()).turn).toBe(3);
-
-  // Turn 3: both attack again and fall together.
-  await b.clickTile(4, 3);
-  await b.clickButton('action-attack');
-  await b.clickTile(6, 3);
-  await page.keyboard.press('Enter');
-  await b.settle();
-  expect((await b.state()).units).toEqual([]);
-  expect(await b.outcome()).toBe('draw');
-  await page.screenshot({ path: 'test-results/battle-result.png' });
-
-  // 다시 하기 restarts the battle.
-  await b.clickButton('restart');
-  await page.waitForFunction(() => (window as any).__BATTLE__.state().turn === 1 && (window as any).__BATTLE__.state().units.length === 2);
-  expect(await b.outcome()).toBe('ongoing');
+  await b.clickTile(1, 4);
+  const orders = await b.orders();
+  expect(orders).toHaveLength(3);
+  expect(orders).toContainEqual({ type: 'move', unitId: 'p-marker', to: { q: 1, r: 4 } });
 });
 
 test('clicking outside the range cancels the command', async ({ page }) => {
   const b = battle(page);
-  await b.clickTile(3, 3);
+  await b.clickTile(...P.gunner);
   await b.clickButton('action-move');
-  await b.clickTile(4, 3);
-  await b.clickTile(7, 1); // not adjacent
+  await b.clickTile(5, 3); // not adjacent
   await b.settle();
   expect(await b.command()).toEqual({ phase: 'idle' });
-  expect(await b.button('start-combat')).toBeNull();
-  expect(await b.unit('hero')).toMatchObject({ pos: { q: 3, r: 3 } });
+  expect(await b.orders()).toEqual([]);
 
   // Clicking empty field while selected just deselects and zooms out.
-  await b.clickTile(3, 3);
-  await b.clickTile(0, 0);
+  await b.clickTile(...P.gunner);
+  await b.clickTile(2, 3);
   await b.settle();
   expect(await b.command()).toEqual({ phase: 'idle' });
   expect(await b.zoom()).toBeCloseTo(1);
