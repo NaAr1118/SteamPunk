@@ -1,7 +1,9 @@
 import Phaser from 'phaser';
-import { type ActionType, type BattleState, type Unit, actionRange, createBattle, endTurn, getUnit } from '../logic/battle';
-import { type CommandState, IDLE, chooseAction, clickTile, confirm } from '../logic/command';
+import { teamOrders } from '../logic/ai';
+import { type ActionType, type BattleState, type Outcome, type Unit, actionArea, actionTargets, createBattle, getUnit } from '../logic/battle';
+import { type CommandState, IDLE, chooseAction, clickTile, orderFor } from '../logic/command';
 import { type Hex, hex, hexCorners, hexEquals, hexKey, hexToPixel, pixelToHex, rectangleField } from '../logic/hex';
+import { type TurnEvent, resolveTurn } from '../logic/turn';
 import type { BattleUIScene } from './BattleUIScene';
 import { COLORS, FONT, drawUnitIcon } from './theme';
 
@@ -11,35 +13,47 @@ const HEX_SIZE = 36;
 /** Camera zoom while a unit is selected. */
 export const SELECT_ZOOM = 1.5;
 const CAMERA_MS = 300;
+const MOVE_MS = 300;
+const SHOT_MS = 280;
+const HP_BAR_W = 40;
 
 /** What the UI scene needs to draw, and the commands it can send back. */
 export interface BattleController {
   battle(): BattleState;
   command(): CommandState;
+  outcome(): Outcome;
+  /** True while a turn is playing out. */
+  busy(): boolean;
   attach(ui: BattleUIScene): void;
   chooseAction(action: ActionType): void;
-  /** Runs the ordered action; the turn ends as soon as it finishes. */
-  confirm(): void;
+  /** 전투 시작: the player's order and the enemies' orders all run at once, then the next turn starts. */
+  startCombat(): void;
   cancel(): void;
+  restart(): void;
 }
 
 /** Debug/test handle exposed as window.__BATTLE__. */
 export interface BattleDebug {
   state(): BattleState;
   command(): CommandState;
+  outcome(): Outcome;
   zoom(): number;
-  /** True once camera pan/zoom and unit movement have finished. */
+  /** True once camera pan/zoom, panels and turn animations have finished. */
   settled(): boolean;
   /** Where tile (q, r) is on screen, in game pixels (accounts for camera zoom). */
   tileCenter(q: number, r: number): { x: number; y: number };
   /** Where a named UI button is on screen, in game pixels. */
   button(name: string): { x: number; y: number; enabled: boolean } | null;
+  /** Events of the last resolved turn. */
+  lastEvents(): readonly TurnEvent[];
 }
 
 /** The battle field: hex tiles and units, plus the camera. HUD and panels live in BattleUIScene. */
 export class BattleScene extends Phaser.Scene implements BattleController {
   private state!: BattleState;
   private cmd: CommandState = IDLE;
+  private result: Outcome = 'ongoing';
+  private turnEvents: readonly TurnEvent[] = [];
   private hovered: Hex | null = null;
   private origin = { x: 0, y: 0 };
   private overlay!: Phaser.GameObjects.Graphics;
@@ -54,9 +68,16 @@ export class BattleScene extends Phaser.Scene implements BattleController {
   create(): void {
     const tiles = rectangleField(FIELD_COLS, FIELD_ROWS);
     this.state = createBattle(tiles, [
-      { id: 'hero', name: '기관사', team: 'player', actions: ['move'], pos: hex(3, 3) },
+      { id: 'hero', name: '기관사', team: 'player', actions: ['move', 'attack'], pos: hex(3, 3) },
+      { id: 'automaton', name: '자동인형', team: 'enemy', actions: ['move', 'attack'], pos: hex(7, 3) },
     ]);
     this.cmd = IDLE;
+    this.result = 'ongoing';
+    this.turnEvents = [];
+    this.animating = false;
+    this.hovered = null;
+    this.unitSprites.clear();
+    this.cameras.main.setZoom(1).centerOn(this.scale.width / 2, this.scale.height / 2);
 
     this.computeOrigin(tiles);
     this.drawTiles(this.add.graphics());
@@ -70,11 +91,11 @@ export class BattleScene extends Phaser.Scene implements BattleController {
       this.drawOverlay();
     });
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
-      if (this.animating) return;
+      if (this.animating || this.result !== 'ongoing') return;
       this.setCommand(clickTile(this.state, this.cmd, this.hexAt(p.worldX, p.worldY)));
     });
     this.input.keyboard?.on('keydown-ESC', () => this.cancel());
-    this.input.keyboard?.on('keydown-ENTER', () => this.confirm());
+    this.input.keyboard?.on('keydown-ENTER', () => this.startCombat());
 
     this.drawOverlay();
     // The UI scene calls attach() once it is created; the game is ready after that.
@@ -91,6 +112,14 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     return this.cmd;
   }
 
+  outcome(): Outcome {
+    return this.result;
+  }
+
+  busy(): boolean {
+    return this.animating;
+  }
+
   attach(ui: BattleUIScene): void {
     this.ui = ui;
     ui.render();
@@ -103,20 +132,29 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     this.setCommand(chooseAction(this.state, this.cmd, action));
   }
 
-  confirm(): void {
-    if (this.animating || this.cmd.phase !== 'targeting' || !this.cmd.target) return;
-    const unitId = this.cmd.unitId;
-    const result = confirm(this.state, this.cmd);
-    this.state = result.battle;
-    this.setCommand(result.command);
-    // Ordering an action is the player's whole turn: once it plays out, the next turn starts.
-    this.animateUnit(unitId, () => {
-      this.state = endTurn(this.state);
+  startCombat(): void {
+    if (this.animating || this.result !== 'ongoing') return;
+    const order = orderFor(this.state, this.cmd);
+    if (!order) return;
+    const turn = resolveTurn(this.state, [order, ...teamOrders(this.state, 'enemy')]);
+    this.turnEvents = turn.events;
+    this.animating = true;
+    this.setCommand(IDLE);
+    void this.playTurn(turn.events).then(() => {
+      this.state = turn.battle;
+      this.result = turn.outcome;
+      this.animating = false;
+      this.render();
     });
   }
 
   cancel(): void {
+    if (this.animating) return;
     this.setCommand(IDLE);
+  }
+
+  restart(): void {
+    this.scene.restart();
   }
 
   // --- state changes ---------------------------------------------------------
@@ -136,23 +174,68 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     this.ui?.render();
   }
 
-  private animateUnit(unitId: string, onDone: () => void): void {
-    const u = getUnit(this.state, unitId);
-    const sprite = this.unitSprites.get(unitId);
-    if (!u || !sprite) return onDone();
-    const to = this.tileCenter(u.pos);
-    this.animating = true;
-    this.tweens.add({
-      targets: sprite,
-      x: to.x,
-      y: to.y,
-      duration: 220,
-      ease: 'Sine.easeInOut',
-      onComplete: () => {
-        this.animating = false;
-        onDone();
-        this.render();
-      },
+  // --- turn playback -------------------------------------------------------------
+
+  /** Plays a resolved turn: all moves together, then all attacks together, then defeats. */
+  private async playTurn(events: readonly TurnEvent[]): Promise<void> {
+    const of = <T extends TurnEvent['type']>(t: T) => events.filter((e): e is Extract<TurnEvent, { type: T }> => e.type === t);
+
+    await Promise.all([
+      ...of('move').map((e) => this.tweenP(this.unitSprites.get(e.unitId), { ...this.tileCenter(e.to), duration: MOVE_MS })),
+      // Both units start toward the contested tile, bump, and go back.
+      ...of('blocked').map((e) => {
+        const from = this.tileCenter(e.from);
+        const to = this.tileCenter(e.to);
+        return this.tweenP(this.unitSprites.get(e.unitId), {
+          x: from.x + (to.x - from.x) * 0.35,
+          y: from.y + (to.y - from.y) * 0.35,
+          duration: MOVE_MS / 2,
+          yoyo: true,
+        });
+      }),
+    ]);
+
+    await Promise.all(of('attack').map((e) => this.playAttack(e)));
+
+    await Promise.all(
+      of('defeated').map(async (e) => {
+        const sprite = this.unitSprites.get(e.unitId);
+        await this.tweenP(sprite, { alpha: 0, scale: 0.6, duration: 350 });
+        sprite?.destroy();
+        this.unitSprites.delete(e.unitId);
+      }),
+    );
+  }
+
+  private async playAttack(e: Extract<TurnEvent, { type: 'attack' }>): Promise<void> {
+    const from = this.unitSprites.get(e.unitId);
+    const to = this.unitSprites.get(e.targetId);
+    if (!from || !to) return;
+    // A glowing brass bolt flies to the target (or past it on a miss).
+    const bolt = this.add.circle(from.x, from.y, 6, 0xffd27a).setStrokeStyle(2, 0xfff3c4).setDepth(20);
+    const endX = e.hit ? to.x : to.x + (to.x - from.x) * 0.3 + 18;
+    const endY = e.hit ? to.y : to.y + (to.y - from.y) * 0.3 - 18;
+    await this.tweenP(bolt, { x: endX, y: endY, duration: SHOT_MS, ease: 'Quad.easeIn' });
+    bolt.destroy();
+
+    const label = e.hit ? `-${e.damage}` : '빗나감';
+    const popup = this.add
+      .text(to.x, to.y - 54, label, { fontFamily: FONT, fontSize: e.hit ? '24px' : '16px', color: e.hit ? '#ff7a5c' : '#d8cbb0' })
+      .setOrigin(0.5)
+      .setStroke('#1b140e', 4)
+      .setDepth(30);
+    if (e.hit) this.setHpBar(e.targetId, e.hpAfter);
+    await Promise.all([
+      this.tweenP(popup, { y: popup.y - 26, alpha: 0, duration: 650, ease: 'Sine.easeOut' }),
+      e.hit ? this.tweenP(to, { alpha: 0.3, duration: 90, yoyo: true, repeat: 1 }) : Promise.resolve(),
+    ]);
+    popup.destroy();
+  }
+
+  private tweenP(target: object | undefined, config: Omit<Phaser.Types.Tweens.TweenBuilderConfig, 'targets'>): Promise<void> {
+    if (!target) return Promise.resolve();
+    return new Promise((resolve) => {
+      this.tweens.add({ ease: 'Sine.easeInOut', ...config, targets: target, onComplete: () => resolve() });
     });
   }
 
@@ -223,18 +306,26 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     g.clear();
     const c = this.cmd;
 
-    if (this.hovered && c.phase !== 'selected') {
+    if (this.hovered && c.phase !== 'selected' && !this.animating) {
       g.fillStyle(COLORS.hover, 0.5);
       g.fillPoints(this.hexPoints(this.hovered, 2), true);
     }
 
     if (c.phase === 'targeting') {
-      for (const t of actionRange(this.state, c.unitId, c.action)) {
-        const isTarget = c.target && hexEquals(t, c.target);
-        const isHover = this.hovered && hexEquals(t, this.hovered);
-        g.fillStyle(isTarget ? COLORS.targetFill : COLORS.rangeFill, isTarget ? 0.85 : isHover ? 0.8 : 0.55);
+      const attack = c.action === 'attack';
+      const targets = actionTargets(this.state, c.unitId, c.action);
+      const isTarget = (h: Hex) => targets.some((t) => hexEquals(t, h));
+      for (const t of actionArea(this.state, c.unitId, c.action)) {
+        if (isTarget(t)) continue;
+        g.fillStyle(attack ? COLORS.attackArea : COLORS.rangeFill, attack ? 0.3 : 0.55);
         g.fillPoints(this.hexPoints(t, 3), true);
-        g.lineStyle(isTarget ? 3 : 2, isTarget ? COLORS.selectEdge : COLORS.rangeEdge, 1);
+      }
+      for (const t of targets) {
+        const chosen = c.target && hexEquals(t, c.target);
+        const hover = this.hovered && hexEquals(t, this.hovered);
+        g.fillStyle(chosen ? COLORS.targetFill : attack ? COLORS.attackArea : COLORS.rangeFill, chosen || hover ? 0.85 : 0.6);
+        g.fillPoints(this.hexPoints(t, 3), true);
+        g.lineStyle(chosen ? 3 : 2, chosen ? COLORS.selectEdge : attack ? COLORS.attackEdge : COLORS.rangeEdge, 1);
         g.strokePoints(this.hexPoints(t, 3), true, true);
       }
     }
@@ -251,10 +342,30 @@ export class BattleScene extends Phaser.Scene implements BattleController {
   private createUnitSprite(u: Unit): Phaser.GameObjects.Container {
     const c = this.tileCenter(u.pos);
     const label = this.add
-      .text(0, 30, u.name, { fontFamily: FONT, fontSize: '13px', color: COLORS.text })
+      .text(0, 28, u.name, { fontFamily: FONT, fontSize: '13px', color: u.team === 'player' ? COLORS.text : '#ff9a80' })
       .setOrigin(0.5, 0)
       .setStroke('#1b140e', 3);
-    return this.add.container(c.x, c.y, [drawUnitIcon(this.add.graphics()), label]).setDepth(10);
+    const hp = this.add.graphics().setName('hp');
+    const sprite = this.add.container(c.x, c.y, [drawUnitIcon(this.add.graphics(), u.team), hp, label]).setDepth(10);
+    sprite.setData('team', u.team).setData('maxHp', u.maxHp);
+    this.drawHpBar(hp, u.team, u.hp, u.maxHp);
+    return sprite;
+  }
+
+  private setHpBar(unitId: string, hp: number): void {
+    const sprite = this.unitSprites.get(unitId);
+    if (!sprite) return;
+    const g = sprite.getByName('hp') as Phaser.GameObjects.Graphics;
+    this.drawHpBar(g, sprite.getData('team'), hp, sprite.getData('maxHp'));
+  }
+
+  private drawHpBar(g: Phaser.GameObjects.Graphics, team: Unit['team'], hp: number, maxHp: number): void {
+    g.clear();
+    const y = -36;
+    g.fillStyle(COLORS.hpBack, 0.9);
+    g.fillRect(-HP_BAR_W / 2 - 1, y - 1, HP_BAR_W + 2, 7);
+    g.fillStyle(team === 'player' ? COLORS.hpPlayer : COLORS.hpEnemy, 1);
+    g.fillRect(-HP_BAR_W / 2, y, (HP_BAR_W * Math.max(0, hp)) / maxHp, 5);
   }
 
   // --- debug -------------------------------------------------------------------
@@ -264,6 +375,7 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     const debug: BattleDebug = {
       state: () => this.state,
       command: () => this.cmd,
+      outcome: () => this.result,
       zoom: () => cam.zoom,
       settled: () => !this.animating && !!this.ui?.isSettled() && !cam.panEffect.isRunning && !cam.zoomEffect.isRunning,
       tileCenter: (q, r) => {
@@ -272,6 +384,7 @@ export class BattleScene extends Phaser.Scene implements BattleController {
         return { x: cam.x + (w.x - v.x) * cam.zoom, y: cam.y + (w.y - v.y) * cam.zoom };
       },
       button: (name) => this.ui?.buttonInfo(name) ?? null,
+      lastEvents: () => this.turnEvents,
     };
     (window as unknown as { __BATTLE__?: BattleDebug }).__BATTLE__ = debug;
   }
