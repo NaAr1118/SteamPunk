@@ -5,13 +5,13 @@ import { type Action, type ActionType, type BattleState, actionArea, actionTarge
 import { type Hex, hexEquals } from './hex';
 
 export type CommandState =
-  | { readonly phase: 'idle' }
+  | { readonly mode: 'idle' }
   /** A unit is selected: camera zooms in, info and action panels are shown. */
-  | { readonly phase: 'selected'; readonly unitId: string }
+  | { readonly mode: 'selected'; readonly unitId: string }
   /** An action was picked: its range is shown and the player picks a target tile. */
-  | { readonly phase: 'targeting'; readonly unitId: string; readonly action: ActionType };
+  | { readonly mode: 'targeting'; readonly unitId: string; readonly action: ActionType };
 
-export const IDLE: CommandState = { phase: 'idle' };
+export const IDLE: CommandState = { mode: 'idle' };
 
 /** Orders given this turn, one per player unit. */
 export type Orders = ReadonlyMap<string, Action>;
@@ -31,14 +31,14 @@ export interface ClickResult {
 
 /** A click on a field tile (or null for empty space outside the field). */
 export function clickTile(b: BattleState, c: CommandState, h: Hex | null): ClickResult {
-  switch (c.phase) {
+  switch (c.mode) {
     case 'idle': {
       const id = h && playerUnitAt(b, h);
-      return { command: id ? { phase: 'selected', unitId: id } : c };
+      return { command: id ? { mode: 'selected', unitId: id } : c };
     }
     case 'selected': {
       const id = h && playerUnitAt(b, h);
-      return { command: id && id !== c.unitId ? { phase: 'selected', unitId: id } : IDLE };
+      return { command: id && id !== c.unitId ? { mode: 'selected', unitId: id } : IDLE };
     }
     case 'targeting': {
       if (!h) return { command: IDLE };
@@ -59,8 +59,8 @@ export function canChoose(b: BattleState, unitId: string, action: ActionType): b
 
 /** Pressing an action button in the panel. */
 export function chooseAction(b: BattleState, c: CommandState, action: ActionType): CommandState {
-  if (c.phase !== 'selected' || !canChoose(b, c.unitId, action)) return c;
-  return { phase: 'targeting', unitId: c.unitId, action };
+  if (c.mode !== 'selected' || !canChoose(b, c.unitId, action)) return c;
+  return { mode: 'targeting', unitId: c.unitId, action };
 }
 
 /** Records (or replaces) a unit's order for this turn. */
@@ -68,7 +68,7 @@ export function setOrder(orders: Orders, order: Action): Orders {
   return new Map(orders).set(order.unitId, order);
 }
 
-/** Orders that still make sense: units that are alive and on the player team. */
+/** Orders that still make sense: units that are alive, on the player team and not busy with a delayed action. */
 export function livingOrders(b: BattleState, orders: Orders): Action[] {
-  return [...orders.values()].filter((o) => b.units.some((u) => u.id === o.unitId && u.team === 'player'));
+  return [...orders.values()].filter((o) => b.units.some((u) => u.id === o.unitId && u.team === 'player' && !u.charge));
 }

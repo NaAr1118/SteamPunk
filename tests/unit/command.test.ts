@@ -16,16 +16,16 @@ describe('command flow', () => {
   it('selects player units only, switches and clears selection', () => {
     const b = battle();
     const sel = clickTile(b, IDLE, hex(1, 2)).command;
-    expect(sel).toEqual({ phase: 'selected', unitId: 'a' });
+    expect(sel).toEqual({ mode: 'selected', unitId: 'a' });
     expect(clickTile(b, IDLE, hex(2, 0)).command).toBe(IDLE);
-    expect(clickTile(b, sel, hex(3, 2)).command).toEqual({ phase: 'selected', unitId: 'b' });
+    expect(clickTile(b, sel, hex(3, 2)).command).toEqual({ mode: 'selected', unitId: 'b' });
     expect(clickTile(b, sel, hex(0, 0)).command).toBe(IDLE);
   });
 
   it('picking a target records the order and returns to idle', () => {
     const b = battle();
     const c = chooseAction(b, clickTile(b, IDLE, hex(1, 2)).command, 'move');
-    expect(c).toEqual({ phase: 'targeting', unitId: 'a', action: 'move' });
+    expect(c).toEqual({ mode: 'targeting', unitId: 'a', action: 'move' });
     expect(clickTile(b, c, hex(1, 1))).toEqual({ command: IDLE, order: { type: 'move', unitId: 'a', to: hex(1, 1) } });
   });
 
@@ -48,6 +48,15 @@ describe('command flow', () => {
     const b = createBattle(rectangleField(8, 5), [u('a', 'gunner', 'player', 0, 2), u('far', 'gunner', 'enemy', 5, 2)]);
     const sel = clickTile(b, IDLE, hex(0, 2)).command;
     expect(chooseAction(b, sel, 'attack')).toBe(sel);
+  });
+
+  it('a unit waiting on a delayed action can be selected but takes no orders', () => {
+    const charge = { action: { type: 'attack' as const, unitId: 'a', targetId: 'e' }, wait: 1 };
+    const b = createBattle(rectangleField(8, 5), [u('a', 'gunner', 'player', 1, 2), u('e', 'gunner', 'enemy', 2, 0)].map((x) => (x.id === 'a' ? { ...x, charge } : x)));
+    const sel = clickTile(b, IDLE, hex(1, 2)).command;
+    expect(sel).toEqual({ mode: 'selected', unitId: 'a' });
+    expect(chooseAction(b, sel, 'move')).toBe(sel);
+    expect(livingOrders(b, setOrder(new Map(), { type: 'move', unitId: 'a', to: hex(1, 1) }))).toEqual([]);
   });
 
   it('keeps one order per unit and drops orders of fallen units', () => {

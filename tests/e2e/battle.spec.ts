@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test';
 
 type Pos = { q: number; r: number };
-type State = { turn: number; units: { id: string; pos: Pos; hp: number }[] };
+type State = { turn: number; phase: number; units: { id: string; pos: Pos; hp: number; charge: unknown }[] };
 
 /** Drives the battle through real canvas clicks, using window.__BATTLE__ to find things. */
 const battle = (page: Page) => {
@@ -65,14 +65,15 @@ test('four kinds on each side; give orders to several characters, then 전투 �
   await b.settle();
   expect(await b.zoom()).toBeCloseTo(1);
   await b.clickTile(1, 3);
-  expect(await b.command()).toEqual({ phase: 'idle' });
+  expect(await b.command()).toEqual({ mode: 'idle' });
   expect(await b.orders()).toEqual([{ type: 'move', unitId: 'p-gunner', to: { q: 1, r: 3 } }]);
   expect(await b.button('start-combat')).toMatchObject({ enabled: true });
 
-  // 투사 has 이동 and 베기.
+  // 투사 has 이동, 도약 and 베기.
   await b.clickTile(...P.brawler);
   await b.settle();
   expect(await b.button('action-cleave')).toMatchObject({ enabled: true });
+  expect(await b.button('action-leap')).toMatchObject({ enabled: true });
   expect(await b.button('action-attack')).toBeNull();
   await b.clickButton('action-move');
   await b.clickTile(2, 2);
@@ -81,7 +82,8 @@ test('four kinds on each side; give orders to several characters, then 전투 �
 
   await b.clickButton('start-combat');
   await b.settle();
-  expect((await b.state()).turn).toBe(2);
+  // One phase passed: turn 1, phase 2.
+  expect(await b.state()).toMatchObject({ turn: 1, phase: 2 });
   expect(await b.unit('p-gunner')).toMatchObject({ pos: { q: 1, r: 3 } });
   expect(await b.unit('p-brawler')).toMatchObject({ pos: { q: 2, r: 2 } });
   // Characters without orders stay put; enemies acted in the same turn.
@@ -124,14 +126,14 @@ test('clicking outside the range cancels the command', async ({ page }) => {
   await b.clickButton('action-move');
   await b.clickTile(5, 3); // not adjacent
   await b.settle();
-  expect(await b.command()).toEqual({ phase: 'idle' });
+  expect(await b.command()).toEqual({ mode: 'idle' });
   expect(await b.orders()).toEqual([]);
 
   // Clicking empty field while selected just deselects and zooms out.
   await b.clickTile(...P.gunner);
   await b.clickTile(2, 3);
   await b.settle();
-  expect(await b.command()).toEqual({ phase: 'idle' });
+  expect(await b.command()).toEqual({ mode: 'idle' });
   expect(await b.zoom()).toBeCloseTo(1);
 });
 
@@ -152,4 +154,30 @@ test('moving into an occupied tile: follows a unit that leaves, collides with on
   expect(await b.unit('p-medic')).toMatchObject({ pos: { q: 1, r: 2 } });
   expect(await b.unit('p-gunner')).toMatchObject({ pos: { q: 0, r: 3 }, hp: 9 });
   expect(await b.unit('p-marker')).toMatchObject({ pos: { q: 0, r: 4 }, hp: 9 });
+});
+
+test('도약 waits one phase: the unit takes no orders meanwhile, then lands', async ({ page }) => {
+  const b = battle(page);
+  await b.clickTile(...P.brawler);
+  await b.clickButton('action-leap');
+  await b.clickTile(3, 2); // 2 tiles east
+  expect(await b.orders()).toEqual([{ type: 'leap', unitId: 'p-brawler', to: { q: 3, r: 2 } }]);
+  await b.clickButton('start-combat');
+  await b.settle();
+
+  // Phase 2: still on its tile, waiting.
+  expect(await b.state()).toMatchObject({ turn: 1, phase: 2 });
+  expect(await b.unit('p-brawler')).toMatchObject({ pos: { q: 1, r: 2 }, charge: { wait: 1 } });
+  await b.clickTile(...P.brawler);
+  await b.settle();
+  expect(await b.button('action-move')).toMatchObject({ enabled: false });
+  await b.clickTile(2, 3); // deselect
+  await page.screenshot({ path: 'test-results/battle-leap-waiting.png' });
+
+  // 전투 시작 works without new orders while a delayed action is due.
+  expect(await b.button('start-combat')).toMatchObject({ enabled: true });
+  await b.clickButton('start-combat');
+  await b.settle();
+  expect(await b.state()).toMatchObject({ turn: 1, phase: 3 });
+  expect(await b.unit('p-brawler')).toMatchObject({ pos: { q: 3, r: 2 }, charge: null });
 });
