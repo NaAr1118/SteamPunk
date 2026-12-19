@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { ACTION_LABELS, type BattleState, type Unit, getUnit } from '../logic/battle';
+import { ACTION_LABELS, type BattleState, type Outcome, type Unit, getUnit } from '../logic/battle';
 import { canChoose } from '../logic/command';
 import type { BattleController } from './BattleScene';
 import { COLORS, FONT, drawUnitIcon } from './theme';
@@ -9,6 +9,12 @@ const PANEL_TOP = 76;
 const PANEL_H = 400;
 const SLIDE_MS = 300;
 
+const RESULT_TEXT: Record<Exclude<Outcome, 'ongoing'>, string> = {
+  victory: '승리',
+  defeat: '패배',
+  draw: '무승부',
+};
+
 interface Button {
   readonly root: Phaser.GameObjects.Container;
   enabled: boolean;
@@ -17,7 +23,7 @@ interface Button {
 /**
  * Screen-space UI over the battle field (not affected by the camera zoom):
  * turn counter, hint, the side panels of the selected unit,
- * and the "행동 시작" button while picking a target.
+ * the "전투 시작" button while picking a target, and the result screen.
  */
 export class BattleUIScene extends Phaser.Scene {
   private ctl!: BattleController;
@@ -30,6 +36,8 @@ export class BattleUIScene extends Phaser.Scene {
   private panelsOpen = false;
   private buttons = new Map<string, Button>();
   private confirmButton!: Button;
+  private resultLayer!: Phaser.GameObjects.Container;
+  private resultText!: Phaser.GameObjects.Text;
 
   constructor() {
     super('BattleUI');
@@ -58,7 +66,10 @@ export class BattleUIScene extends Phaser.Scene {
     this.rightContent = this.add.container(0, 0);
     this.rightPanel.add(this.rightContent);
 
-    this.confirmButton = this.makeButton('confirm', width - 100, height - 30, 160, 40, '행동 시작', () => this.ctl.confirm());
+    this.confirmButton = this.makeButton('start-combat', width - 100, height - 30, 160, 40, '전투 시작', () =>
+      this.ctl.startCombat(),
+    );
+    this.createResultLayer();
 
     this.ctl.attach(this);
   }
@@ -77,14 +88,25 @@ export class BattleUIScene extends Phaser.Scene {
 
     this.confirmButton.root.setVisible(cmd.phase === 'targeting');
     this.setEnabled(this.confirmButton, cmd.phase === 'targeting' && cmd.target !== null);
+
+    const result = this.ctl.outcome();
+    const showResult = result !== 'ongoing' && !this.ctl.busy();
+    this.resultLayer.setVisible(showResult);
+    (this.resultLayer.getByName('blocker') as Phaser.GameObjects.Rectangle).input!.enabled = showResult;
+    if (showResult) this.resultText.setText(RESULT_TEXT[result as Exclude<Outcome, 'ongoing'>]);
   }
 
   /** Screen position and state of a named button, for tests. */
   buttonInfo(name: string): { x: number; y: number; enabled: boolean } | null {
     const b = this.buttons.get(name);
-    if (!b || !b.root.visible || !b.root.active) return null;
+    if (!b || !b.root.active || !this.shown(b.root)) return null;
     const m = b.root.getWorldTransformMatrix();
     return { x: m.tx, y: m.ty, enabled: b.enabled };
+  }
+
+  private shown(o: Phaser.GameObjects.Container): boolean {
+    for (let c: Phaser.GameObjects.Container | null = o; c; c = c.parentContainer) if (!c.visible) return false;
+    return true;
   }
 
   isSettled(): boolean {
@@ -95,16 +117,18 @@ export class BattleUIScene extends Phaser.Scene {
     const cmd = this.ctl.command();
     switch (cmd.phase) {
       case 'idle':
-        return '캐릭터를 클릭해 선택하세요';
-      case 'selected': {
-        const u = getUnit(battle, cmd.unitId);
-        return u?.hasActed ? `${u.name}은(는) 이번 턴에 이미 행동했습니다` : '명령할 행동을 고르세요';
-      }
+        if (this.ctl.busy()) return '전투 중...';
+        return this.ctl.outcome() === 'ongoing' ? '캐릭터를 클릭해 선택하세요' : '';
+      case 'selected':
+        return canChoose(battle, cmd.unitId, 'attack')
+          ? '명령할 행동을 고르세요'
+          : '명령할 행동을 고르세요 (공격 범위 3칸 안에 적이 없습니다)';
       case 'targeting': {
         const label = ACTION_LABELS[cmd.action];
-        return cmd.target
-          ? `${label} 대상을 골랐습니다. 행동 시작을 누르면 실행 후 턴이 끝납니다`
-          : `${label}: 범위 안의 타일을 고르세요 (범위 밖을 누르면 취소)`;
+        if (cmd.target) return `${label} 대상을 골랐습니다. 전투 시작을 누르면 적과 동시에 행동합니다`;
+        return cmd.action === 'attack'
+          ? '공격: 3칸 안의 적을 고르세요 (범위 밖을 누르면 취소)'
+          : '이동: 인접 타일을 고르세요 (범위 밖을 누르면 취소)';
       }
     }
   }
@@ -178,7 +202,8 @@ export class BattleUIScene extends Phaser.Scene {
       .setOrigin(0.5, 0);
     const rows: [string, string][] = [
       ['소속', unit.team === 'player' ? '아군' : '적군'],
-      ['상태', unit.hasActed ? '행동 완료' : '행동 가능'],
+      ['체력', `${unit.hp} / ${unit.maxHp}`],
+      ['공격력', `${unit.damage}`],
       ['위치', `${unit.pos.q}, ${unit.pos.r}`],
     ];
     const lines = rows.flatMap(([k, v], i) => [
@@ -197,6 +222,20 @@ export class BattleUIScene extends Phaser.Scene {
       this.setEnabled(b, canChoose(battle, unit.id, action));
       this.rightContent.add(b.root);
     });
+  }
+
+  // --- result ----------------------------------------------------------------
+
+  private createResultLayer(): void {
+    const { width, height } = this.scale;
+    // Dims the field and swallows clicks while the result is shown.
+    const blocker = this.add.rectangle(width / 2, height / 2, width, height, 0x0d0907, 0.6).setName('blocker').setInteractive();
+    this.resultText = this.add
+      .text(width / 2, height / 2 - 40, '', { fontFamily: FONT, fontSize: '64px', color: COLORS.text })
+      .setOrigin(0.5)
+      .setStroke('#1b140e', 8);
+    const restart = this.makeButton('restart', width / 2, height / 2 + 50, 180, 46, '다시 하기', () => this.ctl.restart());
+    this.resultLayer = this.add.container(0, 0, [blocker, this.resultText, restart.root]).setDepth(100).setVisible(false);
   }
 
   // --- buttons -------------------------------------------------------------

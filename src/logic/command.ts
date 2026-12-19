@@ -1,6 +1,6 @@
-// The player's command flow: select a unit -> pick an action -> pick a target -> confirm.
+// The player's command flow: select a unit -> pick an action -> pick a target -> 전투 시작.
 // Pure state machine; the scenes only render it and forward input to it.
-import { type ActionType, type BattleState, actionRange, buildAction, getUnit, performAction, unitAt } from './battle';
+import { type Action, type ActionType, type BattleState, actionArea, actionTargets, buildAction, unitAt } from './battle';
 import { type Hex, hexEquals } from './hex';
 
 export type CommandState =
@@ -12,8 +12,9 @@ export type CommandState =
 
 export const IDLE: CommandState = { phase: 'idle' };
 
-/** Player units can be selected (even after acting, to inspect them). */
-function selectableAt(b: BattleState, h: Hex): string | null {
+const has = (list: Hex[], h: Hex) => list.some((t) => hexEquals(t, h));
+
+function playerUnitAt(b: BattleState, h: Hex): string | null {
   const u = unitAt(b, h);
   return u && u.team === 'player' ? u.id : null;
 }
@@ -22,16 +23,18 @@ function selectableAt(b: BattleState, h: Hex): string | null {
 export function clickTile(b: BattleState, c: CommandState, h: Hex | null): CommandState {
   switch (c.phase) {
     case 'idle': {
-      const id = h && selectableAt(b, h);
+      const id = h && playerUnitAt(b, h);
       return id ? { phase: 'selected', unitId: id } : c;
     }
     case 'selected': {
-      const id = h && selectableAt(b, h);
+      const id = h && playerUnitAt(b, h);
       return id && id !== c.unitId ? { phase: 'selected', unitId: id } : IDLE;
     }
     case 'targeting': {
-      // Inside the range picks the target; anything else cancels the command.
-      if (h && actionRange(b, c.unitId, c.action).some((t) => hexEquals(t, h))) return { ...c, target: h };
+      if (!h) return IDLE;
+      // A valid target picks it; elsewhere inside the shown range does nothing; outside cancels.
+      if (has(actionTargets(b, c.unitId, c.action), h)) return { ...c, target: h };
+      if (has(actionArea(b, c.unitId, c.action), h)) return c;
       return IDLE;
     }
   }
@@ -39,8 +42,7 @@ export function clickTile(b: BattleState, c: CommandState, h: Hex | null): Comma
 
 /** Whether the selected unit's action button is enabled. */
 export function canChoose(b: BattleState, unitId: string, action: ActionType): boolean {
-  const u = getUnit(b, unitId);
-  return !!u && !u.hasActed && u.actions.includes(action) && actionRange(b, unitId, action).length > 0;
+  return actionTargets(b, unitId, action).length > 0;
 }
 
 /** Pressing an action button in the panel. */
@@ -49,8 +51,8 @@ export function chooseAction(b: BattleState, c: CommandState, action: ActionType
   return { phase: 'targeting', unitId: c.unitId, action, target: null };
 }
 
-/** Pressing "행동 시작": runs the ordered action once a target is picked. */
-export function confirm(b: BattleState, c: CommandState): { battle: BattleState; command: CommandState } {
-  if (c.phase !== 'targeting' || !c.target) return { battle: b, command: c };
-  return { battle: performAction(b, buildAction(c.action, c.unitId, c.target)), command: IDLE };
+/** The order to carry out when 전투 시작 is pressed, or null if no target is picked yet. */
+export function orderFor(b: BattleState, c: CommandState): Action | null {
+  if (c.phase !== 'targeting' || !c.target) return null;
+  return buildAction(b, c.action, c.unitId, c.target);
 }
