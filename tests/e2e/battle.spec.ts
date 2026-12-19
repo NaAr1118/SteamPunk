@@ -67,22 +67,26 @@ test('select -> 이동 -> pick tile -> 행동 시작 moves the character', async
   expect(await b.button('confirm')).toMatchObject({ enabled: true });
   await page.screenshot({ path: 'test-results/battle-target.png' });
 
-  // 행동 시작 runs it.
+  // 행동 시작 runs it, and the turn ends as soon as the move finishes.
   await b.clickButton('confirm');
   await b.settle();
-  expect((await b.state()).units[0]).toMatchObject({ pos: { q: 4, r: 3 }, hasActed: true });
+  expect((await b.state()).units[0]).toMatchObject({ pos: { q: 4, r: 3 }, hasActed: false });
+  expect((await b.state()).turn).toBe(2);
   expect(await b.command()).toEqual({ phase: 'idle' });
 
-  // Already acted: selectable, but 이동 is disabled.
+  // There is no separate end-turn button any more.
+  expect(await b.button('end-turn')).toBeNull();
+
+  // Next turn: the character can be ordered again right away.
   await b.clickTile(4, 3);
   await b.settle();
-  expect(await b.button('action-move')).toMatchObject({ enabled: false });
+  expect(await b.button('action-move')).toMatchObject({ enabled: true });
   await b.clickButton('action-move');
-  expect(await b.command()).toEqual({ phase: 'selected', unitId: 'hero' });
-
-  // 턴 종료 lets it act again.
-  await b.clickButton('end-turn');
-  expect((await b.state()).turn).toBe(2);
+  await b.clickTile(4, 2);
+  await page.keyboard.press('Enter');
+  await b.settle();
+  expect((await b.state()).units[0].pos).toEqual({ q: 4, r: 2 });
+  expect((await b.state()).turn).toBe(3);
   expect(errors).toEqual([]);
 });
 
