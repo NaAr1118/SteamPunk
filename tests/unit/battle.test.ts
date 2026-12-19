@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
+  type UnitSetup,
   actionArea,
   actionTargets,
-  attackTargets,
+  cleaveTiles,
   createBattle,
+  effectTiles,
   getUnit,
   moveTargets,
   outcome,
@@ -12,82 +14,101 @@ import {
 import { hex, hexKey, rectangleField } from '../../src/logic/hex';
 
 const field = rectangleField(8, 5);
-const both = ['move', 'attack'] as const;
-const setup = () =>
-  createBattle(field, [
-    { id: 'a', name: 'A', team: 'player', actions: [...both], pos: hex(1, 2) },
-    { id: 'b', name: 'B', team: 'enemy', actions: [...both], pos: hex(2, 2) },
-    { id: 'far', name: 'F', team: 'enemy', actions: [...both], pos: hex(6, 2) },
-  ]);
+const u = (id: string, kind: UnitSetup['kind'], team: UnitSetup['team'], q: number, r: number, extra: Partial<UnitSetup> = {}): UnitSetup => ({
+  id,
+  kind,
+  team,
+  pos: hex(q, r),
+  ...extra,
+});
+const keys = (hs: { q: number; r: number }[]) => hs.map(hexKey).sort();
 
-describe('battle setup', () => {
-  it('gives every unit 10 HP and 5 damage by default', () => {
-    expect(getUnit(setup(), 'a')).toMatchObject({ hp: 10, maxHp: 10, damage: 5 });
+describe('setup', () => {
+  it('gives every kind 10 HP and its name', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'medic', 'enemy', 4, 2)]);
+    expect(getUnit(s, 'a')).toMatchObject({ hp: 10, maxHp: 10, name: '사수', vulnerable: 0 });
+    expect(getUnit(s, 'b')).toMatchObject({ name: '의무관' });
   });
 
   it('rejects units off the field or sharing a tile', () => {
-    expect(() => createBattle(field, [{ id: 'a', name: 'A', team: 'player', actions: [], pos: hex(-5, 0) }])).toThrow();
-    expect(() =>
-      createBattle(field, [
-        { id: 'a', name: 'A', team: 'player', actions: [], pos: hex(0, 0) },
-        { id: 'b', name: 'B', team: 'enemy', actions: [], pos: hex(0, 0) },
-      ]),
-    ).toThrow();
+    expect(() => createBattle(field, [u('a', 'gunner', 'player', -5, 0)])).toThrow();
+    expect(() => createBattle(field, [u('a', 'gunner', 'player', 0, 0), u('b', 'gunner', 'enemy', 0, 0)])).toThrow();
   });
 });
 
 describe('move', () => {
   it('offers adjacent free tiles only', () => {
-    // 6 neighbors of (1,2) minus the one occupied by b at (2,2).
-    expect(moveTargets(setup(), 'a').map(hexKey).sort()).toEqual(['0,2', '0,3', '1,1', '1,3', '2,1'].sort());
-  });
-
-  it('excludes tiles off the field', () => {
-    const s = createBattle(field, [{ id: 'a', name: 'A', team: 'player', actions: ['move'], pos: hex(0, 0) }]);
-    expect(moveTargets(s, 'a').map(hexKey).sort()).toEqual(['0,1', '1,0']);
-  });
-
-  it('rejects non-adjacent, occupied and off-field targets', () => {
-    const s = setup();
-    expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(1, 4) })).toMatch(/adjacent/);
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'enemy', 2, 2)]);
+    expect(keys(moveTargets(s, 'a'))).toEqual(['0,2', '0,3', '1,1', '1,3', '2,1'].sort());
     expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(2, 2) })).toMatch(/occupied/);
-    expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(1, 1) })).toBeNull();
+    expect(validateAction(s, { type: 'move', unitId: 'a', to: hex(1, 4) })).toMatch(/adjacent/);
   });
 });
 
-describe('attack', () => {
-  it('reaches opponents within 3 tiles only', () => {
-    const s = setup();
-    expect(attackTargets(s, 'a').map((u) => u.id)).toEqual(['b']);
-    expect(validateAction(s, { type: 'attack', unitId: 'a', targetId: 'b' })).toBeNull();
-    expect(validateAction(s, { type: 'attack', unitId: 'a', targetId: 'far' })).toMatch(/range/);
-    expect(validateAction(s, { type: 'attack', unitId: 'b', targetId: 'far' })).toMatch(/opponent/);
+describe('사수 attack (range 3)', () => {
+  it('targets opponents within 3 tiles', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'enemy', 4, 2), u('c', 'gunner', 'enemy', 5, 2)]);
+    expect(actionTargets(s, 'a', 'attack')).toEqual([hex(4, 2)]);
+    expect(validateAction(s, { type: 'attack', unitId: 'a', targetId: 'c' })).toMatch(/range/);
   });
+});
 
-  it('shows all tiles within 3 as the area, but only enemies as targets', () => {
-    const s = setup();
+describe('의무관 (attack range 2, heal within 1)', () => {
+  const s = createBattle(field, [
+    u('m', 'medic', 'player', 1, 2),
+    u('ally', 'gunner', 'player', 2, 2),
+    u('far', 'gunner', 'player', 4, 2),
+    u('e2', 'gunner', 'enemy', 1, 4),
+    u('e3', 'gunner', 'enemy', 1, 0),
+  ]);
+  it('attacks opponents within 2', () => {
+    expect(keys(actionTargets(s, 'm', 'attack'))).toEqual(['1,0', '1,4']);
+  });
+  it('heals itself and allies within 1, not opponents', () => {
+    expect(keys(actionTargets(s, 'm', 'heal'))).toEqual(['1,2', '2,2']);
+    expect(validateAction(s, { type: 'heal', unitId: 'm', targetId: 'far' })).toMatch(/range/);
+    expect(validateAction(s, { type: 'heal', unitId: 'm', targetId: 'e2' })).toMatch(/ally/);
+  });
+});
+
+describe('투사 cleave', () => {
+  it('can aim at any adjacent tile and hits a fan of three', () => {
+    const s = createBattle(field, [u('b', 'brawler', 'player', 2, 2)]);
+    expect(actionTargets(s, 'b', 'cleave')).toHaveLength(6);
+    // Aiming east (3,2) also covers north-east (3,1) and south-east (2,3).
+    expect(keys(cleaveTiles(s, hex(2, 2), hex(3, 2)))).toEqual(['2,3', '3,1', '3,2']);
+    expect(keys(effectTiles(s, 'b', 'cleave', hex(3, 2)))).toEqual(['2,3', '3,1', '3,2']);
+  });
+  it('rejects non-adjacent directions and kinds without it', () => {
+    const s = createBattle(field, [u('b', 'brawler', 'player', 2, 2), u('g', 'gunner', 'player', 0, 0)]);
+    expect(validateAction(s, { type: 'cleave', unitId: 'b', toward: hex(4, 2) })).toMatch(/adjacent/);
+    expect(validateAction(s, { type: 'cleave', unitId: 'g', toward: hex(1, 0) })).toMatch(/cannot/);
+  });
+});
+
+describe('표식술사 mark', () => {
+  it('targets any tile within 2 and covers a radius-1 area', () => {
+    const s = createBattle(field, [u('k', 'marker', 'player', 2, 2)]);
+    expect(actionTargets(s, 'k', 'mark')).toHaveLength(19);
+    expect(effectTiles(s, 'k', 'mark', hex(4, 2))).toHaveLength(7);
+    expect(validateAction(s, { type: 'mark', unitId: 'k', center: hex(5, 2) })).toMatch(/range/);
+  });
+});
+
+describe('ranges shown', () => {
+  it('attack area is every tile in range, targets are only opponents', () => {
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'enemy', 2, 2)]);
     expect(actionTargets(s, 'a', 'attack')).toEqual([hex(2, 2)]);
-    const area = actionArea(s, 'a', 'attack');
-    expect(area.length).toBeGreaterThan(10);
-    expect(area.map(hexKey)).not.toContain('1,2'); // not the attacker's own tile
-  });
-
-  it('is unavailable to units without the action', () => {
-    const s = createBattle(field, [
-      { id: 'a', name: 'A', team: 'player', actions: ['move'], pos: hex(1, 2) },
-      { id: 'b', name: 'B', team: 'enemy', actions: [], pos: hex(2, 2) },
-    ]);
-    expect(actionTargets(s, 'a', 'attack')).toEqual([]);
-    expect(validateAction(s, { type: 'attack', unitId: 'a', targetId: 'b' })).toMatch(/cannot/);
+    expect(actionArea(s, 'a', 'attack').length).toBeGreaterThan(10);
   });
 });
 
 describe('outcome', () => {
   it('is decided by which teams have units left', () => {
-    const s = setup();
+    const s = createBattle(field, [u('a', 'gunner', 'player', 1, 2), u('b', 'gunner', 'enemy', 2, 2)]);
     expect(outcome(s)).toBe('ongoing');
-    expect(outcome({ ...s, units: s.units.filter((u) => u.team === 'player') })).toBe('victory');
-    expect(outcome({ ...s, units: s.units.filter((u) => u.team === 'enemy') })).toBe('defeat');
+    expect(outcome({ ...s, units: s.units.filter((x) => x.team === 'player') })).toBe('victory');
+    expect(outcome({ ...s, units: s.units.filter((x) => x.team === 'enemy') })).toBe('defeat');
     expect(outcome({ ...s, units: [] })).toBe('draw');
   });
 });

@@ -1,9 +1,23 @@
 import Phaser from 'phaser';
 import { teamOrders } from '../logic/ai';
-import { type ActionType, type BattleState, type Outcome, type Unit, actionArea, actionTargets, createBattle, getUnit } from '../logic/battle';
-import { type CommandState, IDLE, chooseAction, clickTile, orderFor } from '../logic/command';
+import {
+  type Action,
+  type ActionType,
+  type BattleState,
+  type Outcome,
+  type Unit,
+  type UnitSetup,
+  actionArea,
+  actionTargets,
+  cleaveTiles,
+  createBattle,
+  effectTiles,
+  getUnit,
+  markTiles,
+} from '../logic/battle';
+import { type CommandState, IDLE, type Orders, chooseAction, clickTile, livingOrders, setOrder } from '../logic/command';
 import { type Hex, hex, hexCorners, hexEquals, hexKey, hexToPixel, pixelToHex, rectangleField } from '../logic/hex';
-import { type TurnEvent, resolveTurn } from '../logic/turn';
+import { type TurnEvent, type TurnResult, resolveTurn } from '../logic/turn';
 import type { BattleUIScene } from './BattleUIScene';
 import { COLORS, FONT, drawUnitIcon } from './theme';
 
@@ -17,16 +31,42 @@ const MOVE_MS = 300;
 const SHOT_MS = 280;
 const HP_BAR_W = 40;
 
+/** Offset (column, row) on the rectangular field to axial coordinates. */
+const at = (col: number, row: number) => hex(col - Math.floor(row / 2), row);
+
+/** Colors of each action's range and order markers. */
+const ACTION_TONE: Record<ActionType, { fill: number; edge: number }> = {
+  move: { fill: COLORS.rangeFill, edge: COLORS.rangeEdge },
+  attack: { fill: COLORS.attackArea, edge: COLORS.attackEdge },
+  cleave: { fill: 0x8c5a1f, edge: COLORS.cleave },
+  heal: { fill: 0x3f7a3a, edge: COLORS.heal },
+  mark: { fill: 0x5b2a8a, edge: COLORS.mark },
+};
+
+/** Starting line-up: both teams field one of each kind, mirrored. */
+const LINEUP: UnitSetup[] = [
+  { id: 'p-medic', kind: 'medic', team: 'player', pos: at(1, 1) },
+  { id: 'p-brawler', kind: 'brawler', team: 'player', pos: at(2, 2) },
+  { id: 'p-gunner', kind: 'gunner', team: 'player', pos: at(1, 3) },
+  { id: 'p-marker', kind: 'marker', team: 'player', pos: at(2, 4) },
+  { id: 'e-medic', kind: 'medic', team: 'enemy', pos: at(9, 1) },
+  { id: 'e-brawler', kind: 'brawler', team: 'enemy', pos: at(8, 2) },
+  { id: 'e-gunner', kind: 'gunner', team: 'enemy', pos: at(9, 3) },
+  { id: 'e-marker', kind: 'marker', team: 'enemy', pos: at(8, 4) },
+];
+
 /** What the UI scene needs to draw, and the commands it can send back. */
 export interface BattleController {
   battle(): BattleState;
   command(): CommandState;
   outcome(): Outcome;
+  /** Orders given so far this turn. */
+  orders(): Orders;
   /** True while a turn is playing out. */
   busy(): boolean;
   attach(ui: BattleUIScene): void;
   chooseAction(action: ActionType): void;
-  /** 전투 시작: the player's order and the enemies' orders all run at once, then the next turn starts. */
+  /** 전투 시작: the player's orders and the enemies' orders all run at once, then the next turn starts. */
   startCombat(): void;
   cancel(): void;
   restart(): void;
@@ -37,6 +77,7 @@ export interface BattleDebug {
   state(): BattleState;
   command(): CommandState;
   outcome(): Outcome;
+  orders(): Action[];
   zoom(): number;
   /** True once camera pan/zoom, panels and turn animations have finished. */
   settled(): boolean;
@@ -52,6 +93,7 @@ export interface BattleDebug {
 export class BattleScene extends Phaser.Scene implements BattleController {
   private state!: BattleState;
   private cmd: CommandState = IDLE;
+  private pending: Orders = new Map();
   private result: Outcome = 'ongoing';
   private turnEvents: readonly TurnEvent[] = [];
   private hovered: Hex | null = null;
@@ -67,11 +109,9 @@ export class BattleScene extends Phaser.Scene implements BattleController {
 
   create(): void {
     const tiles = rectangleField(FIELD_COLS, FIELD_ROWS);
-    this.state = createBattle(tiles, [
-      { id: 'hero', name: '기관사', team: 'player', actions: ['move', 'attack'], pos: hex(3, 3) },
-      { id: 'automaton', name: '자동인형', team: 'enemy', actions: ['move', 'attack'], pos: hex(7, 3) },
-    ]);
+    this.state = createBattle(tiles, LINEUP);
     this.cmd = IDLE;
+    this.pending = new Map();
     this.result = 'ongoing';
     this.turnEvents = [];
     this.animating = false;
@@ -92,7 +132,9 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     });
     this.input.on('pointerdown', (p: Phaser.Input.Pointer) => {
       if (this.animating || this.result !== 'ongoing') return;
-      this.setCommand(clickTile(this.state, this.cmd, this.hexAt(p.worldX, p.worldY)));
+      const r = clickTile(this.state, this.cmd, this.hexAt(p.worldX, p.worldY));
+      if (r.order) this.pending = setOrder(this.pending, r.order);
+      this.setCommand(r.command);
     });
     this.input.keyboard?.on('keydown-ESC', () => this.cancel());
     this.input.keyboard?.on('keydown-ENTER', () => this.startCombat());
@@ -116,6 +158,10 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     return this.result;
   }
 
+  orders(): Orders {
+    return this.pending;
+  }
+
   busy(): boolean {
     return this.animating;
   }
@@ -134,13 +180,14 @@ export class BattleScene extends Phaser.Scene implements BattleController {
 
   startCombat(): void {
     if (this.animating || this.result !== 'ongoing') return;
-    const order = orderFor(this.state, this.cmd);
-    if (!order) return;
-    const turn = resolveTurn(this.state, [order, ...teamOrders(this.state, 'enemy')]);
+    const mine = livingOrders(this.state, this.pending);
+    if (mine.length === 0) return;
+    const turn = resolveTurn(this.state, [...mine, ...teamOrders(this.state, 'enemy')]);
     this.turnEvents = turn.events;
+    this.pending = new Map();
     this.animating = true;
     this.setCommand(IDLE);
-    void this.playTurn(turn.events).then(() => {
+    void this.playTurn(turn).then(() => {
       this.state = turn.battle;
       this.result = turn.outcome;
       this.animating = false;
@@ -176,8 +223,9 @@ export class BattleScene extends Phaser.Scene implements BattleController {
 
   // --- turn playback -------------------------------------------------------------
 
-  /** Plays a resolved turn: all moves together, then all attacks together, then defeats. */
-  private async playTurn(events: readonly TurnEvent[]): Promise<void> {
+  /** Plays a resolved turn phase by phase: self (moves), ally (heals), opponent (attacks, cleaves, marks), then defeats. */
+  private async playTurn(turn: TurnResult): Promise<void> {
+    const events = turn.events;
     const of = <T extends TurnEvent['type']>(t: T) => events.filter((e): e is Extract<TurnEvent, { type: T }> => e.type === t);
 
     await Promise.all([
@@ -195,7 +243,31 @@ export class BattleScene extends Phaser.Scene implements BattleController {
       }),
     ]);
 
-    await Promise.all(of('attack').map((e) => this.playAttack(e)));
+    // Ally phase: heals.
+    await Promise.all(of('heal').map((e) => this.playHeal(e)));
+
+    // Opponent / tile phase: attacks, cleaves and marks, all at once.
+    await Promise.all(
+      events.map((e) => {
+        switch (e.type) {
+          case 'attack':
+            return this.playShot(e.unitId, e.targetId, e.hit, e.damage);
+          case 'cleave':
+            return this.playCleave(e);
+          case 'mark':
+            return this.flashTiles(e.tiles, COLORS.mark);
+          default:
+            return Promise.resolve();
+        }
+      }),
+    );
+
+    // Bars and marks now show the end-of-turn values.
+    for (const u of turn.battle.units) {
+      this.setHpBar(u.id, u.hp);
+      this.setVulnerableBadge(u.id, u.vulnerable);
+    }
+    for (const e of of('defeated')) this.setHpBar(e.unitId, 0);
 
     await Promise.all(
       of('defeated').map(async (e) => {
@@ -207,29 +279,63 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     );
   }
 
-  private async playAttack(e: Extract<TurnEvent, { type: 'attack' }>): Promise<void> {
-    const from = this.unitSprites.get(e.unitId);
-    const to = this.unitSprites.get(e.targetId);
+  private async playShot(fromId: string, toId: string, hit: boolean, damage: number): Promise<void> {
+    const from = this.unitSprites.get(fromId);
+    const to = this.unitSprites.get(toId);
     if (!from || !to) return;
     // A glowing brass bolt flies to the target (or past it on a miss).
     const bolt = this.add.circle(from.x, from.y, 6, 0xffd27a).setStrokeStyle(2, 0xfff3c4).setDepth(20);
-    const endX = e.hit ? to.x : to.x + (to.x - from.x) * 0.3 + 18;
-    const endY = e.hit ? to.y : to.y + (to.y - from.y) * 0.3 - 18;
+    const endX = hit ? to.x : to.x + (to.x - from.x) * 0.3 + 18;
+    const endY = hit ? to.y : to.y + (to.y - from.y) * 0.3 - 18;
     await this.tweenP(bolt, { x: endX, y: endY, duration: SHOT_MS, ease: 'Quad.easeIn' });
     bolt.destroy();
+    await this.popup(to, hit ? `-${damage}` : '빗나감', hit ? '#ff7a5c' : '#d8cbb0', hit);
+  }
 
-    const label = e.hit ? `-${e.damage}` : '빗나감';
-    const popup = this.add
-      .text(to.x, to.y - 54, label, { fontFamily: FONT, fontSize: e.hit ? '24px' : '16px', color: e.hit ? '#ff7a5c' : '#d8cbb0' })
+  private async playCleave(e: Extract<TurnEvent, { type: 'cleave' }>): Promise<void> {
+    const sprite = this.unitSprites.get(e.unitId);
+    if (sprite && e.tiles.length) {
+      // Lunge toward the middle of the fan.
+      const mid = this.tileCenter(e.tiles[Math.floor(e.tiles.length / 2)]);
+      void this.tweenP(sprite, { x: sprite.x + (mid.x - sprite.x) * 0.25, y: sprite.y + (mid.y - sprite.y) * 0.25, duration: 120, yoyo: true });
+    }
+    await this.flashTiles(e.tiles, COLORS.cleave);
+    await Promise.all(e.hits.map((h) => this.popup(this.unitSprites.get(h.targetId), `-${h.damage}`, '#ff7a5c', true)));
+  }
+
+  private async playHeal(e: Extract<TurnEvent, { type: 'heal' }>): Promise<void> {
+    const to = this.unitSprites.get(e.targetId);
+    if (!to) return;
+    if (e.success) {
+      const ring = this.add.circle(to.x, to.y, 10, COLORS.heal, 0.5).setDepth(19);
+      await this.tweenP(ring, { scale: 2.6, alpha: 0, duration: SHOT_MS });
+      ring.destroy();
+    }
+    await this.popup(to, e.success ? `+${e.amount}` : '실패', e.success ? '#9be08a' : '#d8cbb0', false);
+  }
+
+  private async flashTiles(tiles: Hex[], color: number): Promise<void> {
+    const g = this.add.graphics().setDepth(5);
+    for (const t of tiles) {
+      g.fillStyle(color, 0.6);
+      g.fillPoints(this.hexPoints(t, 3), true);
+    }
+    await this.tweenP(g, { alpha: 0, duration: 450, ease: 'Quad.easeIn' });
+    g.destroy();
+  }
+
+  private async popup(at: Phaser.GameObjects.Container | undefined, label: string, color: string, flash: boolean): Promise<void> {
+    if (!at) return;
+    const text = this.add
+      .text(at.x, at.y - 54, label, { fontFamily: FONT, fontSize: label.length > 3 ? '16px' : '24px', color })
       .setOrigin(0.5)
       .setStroke('#1b140e', 4)
       .setDepth(30);
-    if (e.hit) this.setHpBar(e.targetId, e.hpAfter);
     await Promise.all([
-      this.tweenP(popup, { y: popup.y - 26, alpha: 0, duration: 650, ease: 'Sine.easeOut' }),
-      e.hit ? this.tweenP(to, { alpha: 0.3, duration: 90, yoyo: true, repeat: 1 }) : Promise.resolve(),
+      this.tweenP(text, { y: text.y - 26, alpha: 0, duration: 650, ease: 'Sine.easeOut' }),
+      flash ? this.tweenP(at, { alpha: 0.3, duration: 90, yoyo: true, repeat: 1 }) : Promise.resolve(),
     ]);
-    popup.destroy();
+    text.destroy();
   }
 
   private tweenP(target: object | undefined, config: Omit<Phaser.Types.Tweens.TweenBuilderConfig, 'targets'>): Promise<void> {
@@ -311,22 +417,31 @@ export class BattleScene extends Phaser.Scene implements BattleController {
       g.fillPoints(this.hexPoints(this.hovered, 2), true);
     }
 
+    this.drawPendingOrders(g);
+
     if (c.phase === 'targeting') {
-      const attack = c.action === 'attack';
+      const tone = ACTION_TONE[c.action];
       const targets = actionTargets(this.state, c.unitId, c.action);
       const isTarget = (h: Hex) => targets.some((t) => hexEquals(t, h));
       for (const t of actionArea(this.state, c.unitId, c.action)) {
         if (isTarget(t)) continue;
-        g.fillStyle(attack ? COLORS.attackArea : COLORS.rangeFill, attack ? 0.3 : 0.55);
+        g.fillStyle(tone.fill, 0.3);
         g.fillPoints(this.hexPoints(t, 3), true);
       }
       for (const t of targets) {
-        const chosen = c.target && hexEquals(t, c.target);
-        const hover = this.hovered && hexEquals(t, this.hovered);
-        g.fillStyle(chosen ? COLORS.targetFill : attack ? COLORS.attackArea : COLORS.rangeFill, chosen || hover ? 0.85 : 0.6);
+        g.fillStyle(tone.fill, 0.55);
         g.fillPoints(this.hexPoints(t, 3), true);
-        g.lineStyle(chosen ? 3 : 2, chosen ? COLORS.selectEdge : attack ? COLORS.attackEdge : COLORS.rangeEdge, 1);
+        g.lineStyle(2, tone.edge, 1);
         g.strokePoints(this.hexPoints(t, 3), true, true);
+      }
+      // Preview what the hovered target would hit.
+      if (this.hovered && isTarget(this.hovered)) {
+        for (const t of effectTiles(this.state, c.unitId, c.action, this.hovered)) {
+          g.fillStyle(COLORS.targetFill, 0.75);
+          g.fillPoints(this.hexPoints(t, 3), true);
+          g.lineStyle(3, COLORS.selectEdge, 1);
+          g.strokePoints(this.hexPoints(t, 3), true, true);
+        }
       }
     }
 
@@ -339,17 +454,69 @@ export class BattleScene extends Phaser.Scene implements BattleController {
     }
   }
 
+  /** Orders already given this turn: where each unit will go or what it will hit. */
+  private drawPendingOrders(g: Phaser.GameObjects.Graphics): void {
+    for (const o of livingOrders(this.state, this.pending)) {
+      const u = getUnit(this.state, o.unitId);
+      if (!u) continue;
+      const from = this.tileCenter(u.pos);
+      const tone = ACTION_TONE[o.type];
+      const line = (to: Hex) => {
+        const p = this.tileCenter(to);
+        g.lineStyle(3, tone.edge, 0.9);
+        g.lineBetween(from.x, from.y, p.x, p.y);
+        g.fillStyle(tone.edge, 1);
+        g.fillCircle(p.x, p.y, 5);
+      };
+      switch (o.type) {
+        case 'move':
+          line(o.to);
+          g.lineStyle(2, tone.edge, 0.9);
+          g.strokePoints(this.hexPoints(o.to, 6), true, true);
+          break;
+        case 'attack':
+        case 'heal': {
+          const t = getUnit(this.state, o.targetId);
+          if (t) line(t.pos);
+          break;
+        }
+        case 'cleave':
+        case 'mark':
+          for (const t of o.type === 'cleave' ? cleaveTiles(this.state, u.pos, o.toward) : markTiles(this.state, o.center)) {
+            g.fillStyle(tone.fill, 0.4);
+            g.fillPoints(this.hexPoints(t, 4), true);
+            g.lineStyle(2, tone.edge, 0.8);
+            g.strokePoints(this.hexPoints(t, 4), true, true);
+          }
+          break;
+      }
+      // A small badge on the unit's tile: this unit has its order.
+      g.fillStyle(tone.edge, 1);
+      g.fillCircle(from.x + 20, from.y + 14, 6);
+      g.lineStyle(2, COLORS.dark, 1);
+      g.strokeCircle(from.x + 20, from.y + 14, 6);
+    }
+  }
+
   private createUnitSprite(u: Unit): Phaser.GameObjects.Container {
     const c = this.tileCenter(u.pos);
-    const label = this.add
-      .text(0, 28, u.name, { fontFamily: FONT, fontSize: '13px', color: u.team === 'player' ? COLORS.text : '#ff9a80' })
-      .setOrigin(0.5, 0)
-      .setStroke('#1b140e', 3);
+    // No name label on the field: with several units side by side they overlap. The icon shows the kind.
     const hp = this.add.graphics().setName('hp');
-    const sprite = this.add.container(c.x, c.y, [drawUnitIcon(this.add.graphics(), u.team), hp, label]).setDepth(10);
+    const vuln = this.add
+      .text(24, -40, '', { fontFamily: FONT, fontSize: '12px', color: '#f1e2ff', backgroundColor: '#5b2a8a', padding: { x: 3, y: 1 } })
+      .setOrigin(0.5)
+      .setName('vuln')
+      .setVisible(false);
+    const sprite = this.add.container(c.x, c.y, [drawUnitIcon(this.add.graphics(), u.team, u.kind), hp, vuln]).setDepth(10);
     sprite.setData('team', u.team).setData('maxHp', u.maxHp);
     this.drawHpBar(hp, u.team, u.hp, u.maxHp);
     return sprite;
+  }
+
+  /** Purple badge with the turns of double damage left. */
+  private setVulnerableBadge(unitId: string, turns: number): void {
+    const t = this.unitSprites.get(unitId)?.getByName('vuln') as Phaser.GameObjects.Text | undefined;
+    t?.setText(`x2 ${turns}`).setVisible(turns > 0);
   }
 
   private setHpBar(unitId: string, hp: number): void {
@@ -376,6 +543,7 @@ export class BattleScene extends Phaser.Scene implements BattleController {
       state: () => this.state,
       command: () => this.cmd,
       outcome: () => this.result,
+      orders: () => livingOrders(this.state, this.pending),
       zoom: () => cam.zoom,
       settled: () => !this.animating && !!this.ui?.isSettled() && !cam.panEffect.isRunning && !cam.zoomEffect.isRunning,
       tileCenter: (q, r) => {

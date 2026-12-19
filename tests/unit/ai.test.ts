@@ -1,42 +1,63 @@
 import { describe, expect, it } from 'vitest';
-import { createBattle } from '../../src/logic/battle';
 import { chooseOrder, teamOrders } from '../../src/logic/ai';
+import { type Action, type UnitSetup, createBattle, getUnit } from '../../src/logic/battle';
 import { hex, hexDistance, rectangleField } from '../../src/logic/hex';
-import type { Action } from '../../src/logic/battle';
 
 const field = rectangleField(11, 7);
-const both = ['move', 'attack'] as const;
+const u = (id: string, kind: UnitSetup['kind'], team: UnitSetup['team'], q: number, r: number, extra: Partial<UnitSetup> = {}): UnitSetup => ({
+  id,
+  kind,
+  team,
+  pos: hex(q, r),
+  ...extra,
+});
+const order = (setups: UnitSetup[], id: string) => {
+  const s = createBattle(field, setups);
+  return chooseOrder(s, getUnit(s, id)!);
+};
 
 describe('enemy AI', () => {
-  it('attacks a player unit in range', () => {
-    const s = createBattle(field, [
-      { id: 'p', name: 'P', team: 'player', actions: [...both], pos: hex(3, 3) },
-      { id: 'e', name: 'E', team: 'enemy', actions: [...both], pos: hex(5, 3) },
-    ]);
-    expect(teamOrders(s, 'enemy')).toEqual([{ type: 'attack', unitId: 'e', targetId: 'p' }]);
+  it('사수 shoots the most fragile target in range (marked counts double)', () => {
+    expect(order([u('p1', 'gunner', 'player', 4, 3), u('p2', 'gunner', 'player', 3, 3, { hp: 8, vulnerable: 2 }), u('e', 'gunner', 'enemy', 6, 3)], 'e')).toEqual({
+      type: 'attack',
+      unitId: 'e',
+      targetId: 'p2',
+    });
   });
 
-  it('prefers the weakest target in range', () => {
-    const s = createBattle(field, [
-      { id: 'p1', name: 'P', team: 'player', actions: [...both], pos: hex(4, 3) },
-      { id: 'p2', name: 'P', team: 'player', actions: [...both], pos: hex(3, 3), hp: 5 },
-      { id: 'e', name: 'E', team: 'enemy', actions: [...both], pos: hex(5, 3) },
-    ]);
-    expect(chooseOrder(s, s.units[2])).toEqual({ type: 'attack', unitId: 'e', targetId: 'p2' });
-  });
-
-  it('closes in when nobody is in range', () => {
-    const s = createBattle(field, [
-      { id: 'p', name: 'P', team: 'player', actions: [...both], pos: hex(1, 3) },
-      { id: 'e', name: 'E', team: 'enemy', actions: [...both], pos: hex(7, 3) },
-    ]);
-    const o = chooseOrder(s, s.units[1]) as Extract<Action, { type: 'move' }>;
+  it('closes in when nothing is in range', () => {
+    const o = order([u('p', 'gunner', 'player', 1, 3), u('e', 'gunner', 'enemy', 7, 3)], 'e') as Extract<Action, { type: 'move' }>;
     expect(o.type).toBe('move');
     expect(hexDistance(o.to, hex(1, 3))).toBe(5);
   });
 
+  it('투사 swings where it hits the most foes', () => {
+    const o = order([u('p1', 'gunner', 'player', 4, 3), u('p2', 'gunner', 'player', 4, 2), u('p3', 'gunner', 'player', 2, 3), u('e', 'brawler', 'enemy', 3, 3)], 'e');
+    expect(o).toEqual({ type: 'cleave', unitId: 'e', toward: hex(4, 3) });
+  });
+
+  it('의무관 heals a hurt ally nearby before attacking', () => {
+    const setups = [u('p', 'gunner', 'player', 4, 3), u('ally', 'gunner', 'enemy', 6, 2, { hp: 5 }), u('e', 'medic', 'enemy', 6, 3)];
+    expect(order(setups, 'e')).toEqual({ type: 'heal', unitId: 'e', targetId: 'ally' });
+    setups[1] = u('ally', 'gunner', 'enemy', 6, 2, { hp: 9 });
+    expect(order(setups, 'e')).toEqual({ type: 'attack', unitId: 'e', targetId: 'p' });
+  });
+
+  it('표식술사 marks where it covers the most unmarked foes', () => {
+    const o = order([u('p1', 'gunner', 'player', 4, 3), u('p2', 'gunner', 'player', 4, 4), u('e', 'marker', 'enemy', 6, 3)], 'e') as Extract<Action, { type: 'mark' }>;
+    expect(o.type).toBe('mark');
+    expect(hexDistance(o.center, hex(4, 3))).toBeLessThanOrEqual(1);
+    expect(hexDistance(o.center, hex(4, 4))).toBeLessThanOrEqual(1);
+  });
+
+  it('teammates do not step into the same tile', () => {
+    const s = createBattle(field, [u('p', 'gunner', 'player', 1, 3), u('e1', 'gunner', 'enemy', 7, 2), u('e2', 'gunner', 'enemy', 7, 4)]);
+    const orders = teamOrders(s, 'enemy') as Extract<Action, { type: 'move' }>[];
+    expect(orders).toHaveLength(2);
+    expect(orders[0].to).not.toEqual(orders[1].to);
+  });
+
   it('does nothing without opponents', () => {
-    const s = createBattle(field, [{ id: 'e', name: 'E', team: 'enemy', actions: [...both], pos: hex(7, 3) }]);
-    expect(teamOrders(s, 'enemy')).toEqual([]);
+    expect(teamOrders(createBattle(field, [u('e', 'gunner', 'enemy', 7, 3)]), 'enemy')).toEqual([]);
   });
 });

@@ -1,5 +1,19 @@
 import Phaser from 'phaser';
-import { ACTION_LABELS, type BattleState, type Outcome, type Unit, getUnit } from '../logic/battle';
+import {
+  ACTION_LABELS,
+  type ActionType,
+  type BattleState,
+  CLEAVE_DAMAGE,
+  HEAL_AMOUNT,
+  HEAL_RANGE,
+  KINDS,
+  MARK_RADIUS,
+  MARK_RANGE,
+  MARK_TURNS,
+  type Outcome,
+  type Unit,
+  getUnit,
+} from '../logic/battle';
 import { canChoose } from '../logic/command';
 import type { BattleController } from './BattleScene';
 import { COLORS, FONT, drawUnitIcon } from './theme';
@@ -8,6 +22,14 @@ const PANEL_W = 220;
 const PANEL_TOP = 76;
 const PANEL_H = 400;
 const SLIDE_MS = 300;
+
+const TARGET_HINT: Record<ActionType, string> = {
+  move: '이동: 인접 타일을 고르세요',
+  attack: '공격: 범위 안의 적을 고르세요',
+  cleave: '베기: 방향을 고르세요 (그 방향과 양옆 1칸)',
+  heal: '치유: 1칸 안의 아군을 고르세요',
+  mark: '표식: 2칸 안의 타일을 고르세요 (주변 1칸의 적이 다음 턴부터 3턴간 피해 2배)',
+};
 
 const RESULT_TEXT: Record<Exclude<Outcome, 'ongoing'>, string> = {
   victory: '승리',
@@ -86,10 +108,10 @@ export class BattleUIScene extends Phaser.Scene {
     if (cmd.phase === 'selected' && unit) this.fillPanels(battle, unit);
     this.slidePanels(cmd.phase === 'selected');
 
-    this.confirmButton.root.setVisible(cmd.phase === 'targeting');
-    this.setEnabled(this.confirmButton, cmd.phase === 'targeting' && cmd.target !== null);
-
     const result = this.ctl.outcome();
+    this.confirmButton.root.setVisible(cmd.phase === 'idle' && result === 'ongoing' && !this.ctl.busy());
+    this.setEnabled(this.confirmButton, this.ctl.orders().size > 0);
+
     const showResult = result !== 'ongoing' && !this.ctl.busy();
     this.resultLayer.setVisible(showResult);
     (this.resultLayer.getByName('blocker') as Phaser.GameObjects.Rectangle).input!.enabled = showResult;
@@ -116,20 +138,39 @@ export class BattleUIScene extends Phaser.Scene {
   private hint(battle: BattleState): string {
     const cmd = this.ctl.command();
     switch (cmd.phase) {
-      case 'idle':
+      case 'idle': {
         if (this.ctl.busy()) return '전투 중...';
-        return this.ctl.outcome() === 'ongoing' ? '캐릭터를 클릭해 선택하세요' : '';
-      case 'selected':
-        return canChoose(battle, cmd.unitId, 'attack')
-          ? '명령할 행동을 고르세요'
-          : '명령할 행동을 고르세요 (공격 범위 3칸 안에 적이 없습니다)';
-      case 'targeting': {
-        const label = ACTION_LABELS[cmd.action];
-        if (cmd.target) return `${label} 대상을 골랐습니다. 전투 시작을 누르면 적과 동시에 행동합니다`;
-        return cmd.action === 'attack'
-          ? '공격: 3칸 안의 적을 고르세요 (범위 밖을 누르면 취소)'
-          : '이동: 인접 타일을 고르세요 (범위 밖을 누르면 취소)';
+        if (this.ctl.outcome() !== 'ongoing') return '';
+        const total = battle.units.filter((u) => u.team === 'player').length;
+        const given = [...this.ctl.orders().keys()].filter((id) => getUnit(battle, id)).length;
+        return given === 0
+          ? `명령 0/${total} · 캐릭터를 클릭해 행동을 정하세요`
+          : `명령 ${given}/${total} · 다 정했으면 전투 시작을 누르세요`;
       }
+      case 'selected': {
+        const current = this.ctl.orders().get(cmd.unitId);
+        return current ? `명령할 행동을 고르세요 (현재 명령: ${ACTION_LABELS[current.type]})` : '명령할 행동을 고르세요';
+      }
+      case 'targeting':
+        return `${TARGET_HINT[cmd.action]} · 범위 밖을 누르면 취소`;
+    }
+  }
+
+  /** One-line description of an action for this unit. */
+  private describe(unit: Unit, action: ActionType): string {
+    switch (action) {
+      case 'move':
+        return '인접한 빈 타일로 1칸';
+      case 'attack': {
+        const a = KINDS[unit.kind].attack!;
+        return `${a.range}칸 안의 적 1명 · 피해 ${a.damage}`;
+      }
+      case 'cleave':
+        return `고른 방향과 양옆 1칸 · 피해 ${CLEAVE_DAMAGE}`;
+      case 'heal':
+        return `${HEAL_RANGE}칸 안의 아군 · 체력 +${HEAL_AMOUNT}`;
+      case 'mark':
+        return `${MARK_RANGE}칸 안 지점의 주변 ${MARK_RADIUS}칸 적 · 다음 턴부터 ${MARK_TURNS}턴 피해 2배`;
     }
   }
 
@@ -196,15 +237,16 @@ export class BattleUIScene extends Phaser.Scene {
     portrait.fillCircle(0, 0, 40);
     portrait.lineStyle(2, COLORS.brass, 1);
     portrait.strokeCircle(0, 0, 40);
-    const icon = drawUnitIcon(this.add.graphics({ x: cx, y: 100 })).setScale(1.4);
+    const icon = drawUnitIcon(this.add.graphics({ x: cx, y: 100 }), unit.team, unit.kind).setScale(1.4);
     const name = this.add
       .text(cx, 152, unit.name, { fontFamily: FONT, fontSize: '22px', color: COLORS.lightText })
       .setOrigin(0.5, 0);
+    const order = this.ctl.orders().get(unit.id);
     const rows: [string, string][] = [
-      ['소속', unit.team === 'player' ? '아군' : '적군'],
+      ['역할', KINDS[unit.kind].role],
       ['체력', `${unit.hp} / ${unit.maxHp}`],
-      ['공격력', `${unit.damage}`],
-      ['위치', `${unit.pos.q}, ${unit.pos.r}`],
+      ['상태', unit.vulnerable > 0 ? `피해 2배 (${unit.vulnerable}턴)` : '정상'],
+      ['명령', order ? ACTION_LABELS[order.type] : '없음'],
     ];
     const lines = rows.flatMap(([k, v], i) => [
       this.add.text(34, 200 + i * 30, k, { fontFamily: FONT, fontSize: '16px', color: COLORS.dimText }),
@@ -215,12 +257,20 @@ export class BattleUIScene extends Phaser.Scene {
     this.leftContent.add([portrait, icon, name, ...lines]);
 
     // Right: one button per action this unit has.
-    unit.actions.forEach((action, i) => {
-      const b = this.makeButton(`action-${action}`, cx, 80 + i * 56, 160, 44, ACTION_LABELS[action], () =>
-        this.ctl.chooseAction(action),
-      );
+    KINDS[unit.kind].actions.forEach((action, i) => {
+      const y = 78 + i * 96;
+      const b = this.makeButton(`action-${action}`, cx, y, 160, 42, ACTION_LABELS[action], () => this.ctl.chooseAction(action));
       this.setEnabled(b, canChoose(battle, unit.id, action));
-      this.rightContent.add(b.root);
+      const caption = this.add
+        .text(cx, y + 28, this.describe(unit, action), {
+          fontFamily: FONT,
+          fontSize: '13px',
+          color: COLORS.dimText,
+          align: 'center',
+          wordWrap: { width: PANEL_W - 50 },
+        })
+        .setOrigin(0.5, 0);
+      this.rightContent.add([b.root, caption]);
     });
   }
 
