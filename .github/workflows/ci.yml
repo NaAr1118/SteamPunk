@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Unit tests
+        run: npm test
+      - name: Build
+        run: npm run build
+      - name: Browser smoke test
+        run: npm run test:e2e
+      - name: Screenshot of the running game
+        if: always()
+        run: |
+          mkdir -p screenshots
+          npm run preview > /tmp/preview.log 2>&1 &
+          for i in $(seq 1 30); do curl -sf http://localhost:4173 >/dev/null && break; sleep 1; done
+          npm run screenshot -- http://localhost:4173 screenshots/game.png 2000
+      - name: Upload playable build (download, unzip, open with any static server)
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-build
+          path: dist
+      - name: Upload screenshots and test report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-output
+          path: |
+            screenshots
+            test-results
+            playwright-report
+          if-no-files-found: ignore

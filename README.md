@@ -1,0 +1,8 @@
+# SteamPunk
+
+Phaser 4 + TypeScript로 만드는 스팀펑크 웹 게임. 개발은 전부 클라우드(Claude Code 세션 + GitHub Actions)에서 진행합니다.
+
+- 빌드·테스트: GitHub Actions `CI` 워크플로 (PR마다 자동 실행, 스크린샷과 플레이 가능한 빌드를 아티팩트로 제공)
+- 플레이: `main`에 병합되면 GitHub Pages로 배포 (Settings > Pages > Source = GitHub Actions)
+
+개발 명령은 [CLAUDE.md](CLAUDE.md)를 참고하세요.
