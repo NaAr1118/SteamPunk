@@ -1,5 +1,5 @@
 import Phaser from 'phaser';
-import { BootScene } from './scenes/BootScene';
+import { BattleScene } from './scenes/BattleScene';
 
 const game = new Phaser.Game({
   type: Phaser.AUTO,
@@ -8,7 +8,7 @@ const game = new Phaser.Game({
   height: 540,
   backgroundColor: '#2a1f16',
   scale: { mode: Phaser.Scale.FIT, autoCenter: Phaser.Scale.CENTER_BOTH },
-  scene: [BootScene],
+  scene: [BattleScene],
 });
 
 // Exposed for e2e tests and debugging from the browser console.
