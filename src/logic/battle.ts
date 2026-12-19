@@ -14,7 +14,7 @@ export const HEAL_RANGE = 1;
 /** 표식: pick a tile within MARK_RANGE; enemies within MARK_RADIUS of it take double damage. */
 export const MARK_RANGE = 2;
 export const MARK_RADIUS = 1;
-/** Turns the mark lasts, counting the turn it is applied. */
+/** Turns the mark lasts, starting from the turn after it is applied. */
 export const MARK_TURNS = 3;
 
 export interface KindInfo {
@@ -63,6 +63,20 @@ export type Action =
   | { type: 'heal'; unitId: string; targetId: string }
   | { type: 'mark'; unitId: string; center: Hex };
 export type ActionType = Action['type'];
+
+/**
+ * Who an action's effect lands on. A turn resolves in this order:
+ * self (moves, self buffs) -> ally (heals, ally buffs) -> opponent (attacks and other actions on enemies or tiles).
+ */
+export type ActionPhase = 'self' | 'ally' | 'opponent';
+export const PHASE_ORDER: readonly ActionPhase[] = ['self', 'ally', 'opponent'];
+export const ACTION_PHASE: Record<ActionType, ActionPhase> = {
+  move: 'self',
+  heal: 'ally',
+  attack: 'opponent',
+  cleave: 'opponent',
+  mark: 'opponent',
+};
 
 /** Display name of each action type. */
 export const ACTION_LABELS: Record<ActionType, string> = {

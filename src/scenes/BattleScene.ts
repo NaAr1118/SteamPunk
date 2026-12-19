@@ -223,7 +223,7 @@ export class BattleScene extends Phaser.Scene implements BattleController {
 
   // --- turn playback -------------------------------------------------------------
 
-  /** Plays a resolved turn: moves, then marks, then attacks/cleaves/heals together, then defeats. */
+  /** Plays a resolved turn phase by phase: self (moves), ally (heals), opponent (attacks, cleaves, marks), then defeats. */
   private async playTurn(turn: TurnResult): Promise<void> {
     const events = turn.events;
     const of = <T extends TurnEvent['type']>(t: T) => events.filter((e): e is Extract<TurnEvent, { type: T }> => e.type === t);
@@ -243,12 +243,10 @@ export class BattleScene extends Phaser.Scene implements BattleController {
       }),
     ]);
 
-    const marks = of('mark');
-    if (marks.length) {
-      await Promise.all(marks.map((e) => this.flashTiles(e.tiles, COLORS.mark)));
-      for (const e of marks) for (const id of e.affected) this.setVulnerableBadge(id, 3);
-    }
+    // Ally phase: heals.
+    await Promise.all(of('heal').map((e) => this.playHeal(e)));
 
+    // Opponent / tile phase: attacks, cleaves and marks, all at once.
     await Promise.all(
       events.map((e) => {
         switch (e.type) {
@@ -256,8 +254,8 @@ export class BattleScene extends Phaser.Scene implements BattleController {
             return this.playShot(e.unitId, e.targetId, e.hit, e.damage);
           case 'cleave':
             return this.playCleave(e);
-          case 'heal':
-            return this.playHeal(e);
+          case 'mark':
+            return this.flashTiles(e.tiles, COLORS.mark);
           default:
             return Promise.resolve();
         }

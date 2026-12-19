@@ -28,7 +28,7 @@ const TARGET_HINT: Record<ActionType, string> = {
   attack: '공격: 범위 안의 적을 고르세요',
   cleave: '베기: 방향을 고르세요 (그 방향과 양옆 1칸)',
   heal: '치유: 1칸 안의 아군을 고르세요',
-  mark: '표식: 2칸 안의 타일을 고르세요 (주변 1칸의 적이 3턴간 피해 2배)',
+  mark: '표식: 2칸 안의 타일을 고르세요 (주변 1칸의 적이 다음 턴부터 3턴간 피해 2배)',
 };
 
 const RESULT_TEXT: Record<Exclude<Outcome, 'ongoing'>, string> = {
@@ -170,7 +170,7 @@ export class BattleUIScene extends Phaser.Scene {
       case 'heal':
         return `${HEAL_RANGE}칸 안의 아군 · 체력 +${HEAL_AMOUNT}`;
       case 'mark':
-        return `${MARK_RANGE}칸 안 지점의 주변 ${MARK_RADIUS}칸 적 · ${MARK_TURNS}턴 피해 2배`;
+        return `${MARK_RANGE}칸 안 지점의 주변 ${MARK_RADIUS}칸 적 · 다음 턴부터 ${MARK_TURNS}턴 피해 2배`;
     }
   }
 

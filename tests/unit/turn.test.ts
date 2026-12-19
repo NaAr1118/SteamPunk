@@ -101,7 +101,7 @@ describe('치유 (heal)', () => {
     expect(getUnit(resolveTurn(s, [{ type: 'heal', unitId: 'm', targetId: 'm' }]).battle, 'm')?.hp).toBe(10);
   });
 
-  it('is applied together with damage, so it can save a unit', () => {
+  it('lands before damage, so it can save a unit', () => {
     const s = createBattle(field, [u('m', 'medic', 'player', 1, 2), u('a', 'gunner', 'player', 2, 2, { hp: 5 }), u('e', 'gunner', 'enemy', 4, 2)]);
     const r = resolveTurn(s, [
       { type: 'heal', unitId: 'm', targetId: 'a' },
@@ -122,31 +122,32 @@ describe('치유 (heal)', () => {
 });
 
 describe('표식 (mark)', () => {
-  it('doubles damage taken the same turn and lasts 3 turns in total', () => {
+  it('lands with this turn\'s attacks, doubles damage from the next turn, for 3 turns', () => {
     const s = createBattle(field, [
       u('k', 'marker', 'player', 1, 2),
       u('g', 'gunner', 'player', 1, 3),
       u('e', 'gunner', 'enemy', 3, 2),
       u('e2', 'gunner', 'enemy', 4, 1),
     ]);
-    // Turn 1: mark around e (covers e and e2) and shoot e in the same turn: 5 x 2 = 10.
+    const shoot = (b: typeof s) => resolveTurn(b, [{ type: 'attack', unitId: 'g', targetId: 'e' }]);
+    // Turn 1: mark around e and shoot e2 in the same turn: same phase, so not doubled yet.
     const t1 = resolveTurn(s, [
       { type: 'mark', unitId: 'k', center: hex(3, 2) },
       { type: 'attack', unitId: 'g', targetId: 'e2' },
     ]);
-    expect(getUnit(t1.battle, 'e2')).toBeUndefined();
-    expect(getUnit(t1.battle, 'e')?.vulnerable).toBe(2);
-    // Turns 2 and 3 still doubled, turn 4 back to normal.
-    const t2 = resolveTurn(t1.battle, []);
-    expect(getUnit(t2.battle, 'e')?.vulnerable).toBe(1);
-    const shoot = (b: typeof s) => resolveTurn(b, [{ type: 'attack', unitId: 'g', targetId: 'e' }]);
-    expect(getUnit(shoot(t2.battle).battle, 'e')).toBeUndefined(); // 3rd turn: doubled, 10 damage
-    const t3 = resolveTurn(t2.battle, []);
-    expect(getUnit(t3.battle, 'e')?.vulnerable).toBe(0);
-    expect(getUnit(shoot(t3.battle).battle, 'e')?.hp).toBe(5); // 4th turn: normal
+    expect(getUnit(t1.battle, 'e2')).toMatchObject({ hp: 5, vulnerable: 3 });
+    expect(getUnit(t1.battle, 'e')?.vulnerable).toBe(3);
+    // Turns 2, 3 and 4 are doubled (10 damage = defeated), turn 5 is back to normal.
+    let b = t1.battle;
+    for (let turn = 2; turn <= 4; turn++) {
+      expect(getUnit(shoot(b).battle, 'e')).toBeUndefined();
+      b = resolveTurn(b, []).battle;
+    }
+    expect(getUnit(b, 'e')?.vulnerable).toBe(0);
+    expect(getUnit(shoot(b).battle, 'e')?.hp).toBe(5);
   });
 
-  it('only affects opponents in the area after moving, and re-marking resets it', () => {
+  it('only affects opponents in the area after moving; re-marking refreshes it', () => {
     const s = createBattle(field, [
       u('k', 'marker', 'player', 1, 2),
       u('ally', 'gunner', 'player', 3, 1),
@@ -158,9 +159,41 @@ describe('표식 (mark)', () => {
       { type: 'move', unitId: 'run', to: hex(5, 2) },
     ]);
     expect(r.events.find((e) => e.type === 'mark')).toMatchObject({ affected: ['e'] });
-    expect(getUnit(r.battle, 'e')?.vulnerable).toBe(2);
+    expect(getUnit(r.battle, 'e')?.vulnerable).toBe(3);
     expect(getUnit(r.battle, 'ally')?.vulnerable).toBe(0);
     expect(getUnit(r.battle, 'run')?.vulnerable).toBe(0);
+  });
+
+  it('an existing mark still doubles damage in the turn it is refreshed', () => {
+    const s = createBattle(field, [u('k', 'marker', 'player', 1, 2), u('g', 'gunner', 'player', 1, 3), u('e', 'gunner', 'enemy', 3, 2, { vulnerable: 1 })]);
+    const r = resolveTurn(s, [
+      { type: 'mark', unitId: 'k', center: hex(3, 2) },
+      { type: 'attack', unitId: 'g', targetId: 'e' },
+    ]);
+    expect(getUnit(r.battle, 'e')).toBeUndefined();
+  });
+});
+
+describe('phase order: self -> ally -> opponent', () => {
+  it('heals land before damage, so a heal on a full-HP unit is wasted', () => {
+    const s = createBattle(field, [u('m', 'medic', 'player', 1, 2), u('a', 'gunner', 'player', 2, 2, { hp: 9 }), u('e', 'gunner', 'enemy', 4, 2)]);
+    const r = resolveTurn(s, [
+      { type: 'attack', unitId: 'e', targetId: 'a' },
+      { type: 'heal', unitId: 'm', targetId: 'a' },
+    ]);
+    // 9 -> heal (capped at 10) -> 5 damage = 5.
+    expect(getUnit(r.battle, 'a')?.hp).toBe(5);
+    expect(r.events.map((e) => e.type)).toEqual(['heal', 'attack']);
+  });
+
+  it('moves come first: a unit that walks into a cleave gets hit', () => {
+    const s = createBattle(field, [u('b', 'brawler', 'player', 2, 2), u('f', 'gunner', 'enemy', 4, 1)]);
+    const r = resolveTurn(s, [
+      { type: 'cleave', unitId: 'b', toward: hex(3, 2) },
+      { type: 'move', unitId: 'f', to: hex(3, 1) },
+    ]);
+    expect(r.events.map((e) => e.type)).toEqual(['move', 'cleave']);
+    expect(getUnit(r.battle, 'f')?.hp).toBe(7);
   });
 });
 
